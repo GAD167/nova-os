@@ -2,10 +2,21 @@ import type { NovaSettings } from '../types/nova';
 
 const STORAGE_KEY = 'nova_os_settings_v1';
 
+export function getDefaultCompanionProxyUrl(): string {
+  if (
+    typeof window !== 'undefined' &&
+    Boolean(import.meta.env?.DEV) &&
+    (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
+  ) {
+    return '/api/nvidia/v1';
+  }
+  return 'http://127.0.0.1:8765/proxy/nvidia';
+}
+
 export const DEFAULT_SETTINGS: NovaSettings = {
   nvidiaApiKey: '',
   nvidiaRouteMode: 'companion',
-  companionProxyUrl: 'http://127.0.0.1:8765/proxy/nvidia',
+  companionProxyUrl: getDefaultCompanionProxyUrl(),
   relayWorkerUrl: '',
   nvidiaModels: {
     fast: 'meta/llama-3.3-70b-instruct',
@@ -90,11 +101,20 @@ export function resolveSecretUpdate(inputValue: string, existingValue: string): 
 export function loadSettings(): NovaSettings {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return structuredClone(DEFAULT_SETTINGS);
+    if (!raw) {
+      return {
+        ...structuredClone(DEFAULT_SETTINGS),
+        companionProxyUrl: getDefaultCompanionProxyUrl(),
+      };
+    }
     const parsed = JSON.parse(raw) as Partial<NovaSettings>;
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
+      companionProxyUrl:
+        typeof parsed.companionProxyUrl === 'string' && parsed.companionProxyUrl.trim()
+          ? parsed.companionProxyUrl.trim()
+          : getDefaultCompanionProxyUrl(),
       nvidiaApiKey: normalizeSecretInput(parsed.nvidiaApiKey ?? ''),
       groqApiKey: normalizeSecretInput(parsed.groqApiKey ?? ''),
       openRouterApiKey: normalizeSecretInput(parsed.openRouterApiKey ?? ''),

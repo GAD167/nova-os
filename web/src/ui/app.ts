@@ -965,8 +965,8 @@ export class NovaApp {
             <option value="direct" ${this.settings.nvidiaRouteMode === 'direct' ? 'selected' : ''}>Direct Browser Endpoint (may hit CORS)</option>
           </select>
         </label>
-        <label class="field">Companion Proxy URL
-          <input id="cfg-proxy-url" type="url" value="${escapeHtml(this.settings.companionProxyUrl)}" />
+        <label class="field">Companion Proxy URL (supports relative paths like /api/nvidia/v1)
+          <input id="cfg-proxy-url" type="text" value="${escapeHtml(this.settings.companionProxyUrl)}" placeholder="/api/nvidia/v1 or http://127.0.0.1:8765/proxy/nvidia" />
         </label>
         <label class="field">Relay Worker URL (Optional)
           <input id="cfg-relay-url" type="url" value="${escapeHtml(this.settings.relayWorkerUrl)}" placeholder="https://nova-relay.yourname.workers.dev" />
