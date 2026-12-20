@@ -27,9 +27,19 @@ describe('model selection helpers', () => {
     expect(pickPreferredModel(SAMPLE_MODELS, 'fast', 'retired/old-model')).toBe(
       'meta/llama-3.3-70b-instruct',
     );
-    expect(pickPreferredModel(SAMPLE_MODELS, 'coding', '')).toBe('bigcode/starcoder2-15b');
+    expect(pickPreferredModel(SAMPLE_MODELS, 'coding', '')).toBe('qwen/qwen3-coder-480b');
     expect(pickPreferredModel(SAMPLE_MODELS, 'vision', 'retired/old-vlm')).toBe(
       'meta/llama-3.2-11b-vision-instruct',
+    );
+  });
+
+  it('skips embedding/retriever models when auto-selecting vision', () => {
+    const withEmbedVlm: ModelInfo[] = [
+      { id: 'nvidia/llama-3.2-nemoretriever-1b-vlm-embed-v1' },
+      { id: 'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning' },
+    ];
+    expect(pickPreferredModel(withEmbedVlm, 'vision', '')).toBe(
+      'nvidia/nemotron-3-nano-omni-30b-a3b-reasoning',
     );
   });
 

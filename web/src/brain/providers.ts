@@ -126,17 +126,22 @@ export function pickPreferredModel(
     return trimmed;
   }
 
-  const nonChatRe = /(embed|rerank|reward|guard|parse|ocr|clip|whisper|tts|audio)/i;
-  const instructChatRe = /(instruct|chat|llama|qwen|gemma|mistral|nemotron)/i;
-  const codingRe = /(code|coder|deepseek|starcoder|qwen|nemotron|instruct|chat)/i;
-  const visionRe = /(vision|-vl\b|_vl\b|vl-|vlm|multimodal|paligemma|neva|vila|kosmos|pixtral|llava)/i;
+  const nonChatRe =
+    /(embed|rerank|reward|guard|parse|ocr|clip|whisper|tts|audio|retriever|detector|calibration|gliner|pii)/i;
+  const instructChatRe = /(instruct|chat|-it\b|llama|qwen|gemma|mistral|nemotron|minimax|kimi)/i;
+  const codingRe = /(deepseek|coder|reasoning|kimi|ultra|code|starcoder|qwen|nemotron|instruct|chat)/i;
+  const visionRe = /(vision|-vl\b|_vl\b|vl-|vlm|omni|multimodal|paligemma|neva|vila|kosmos|pixtral|llava|gemma-3)/i;
 
   if (slot === 'vision') {
-    const vlm = models.find((m) => visionRe.test(m.id));
+    const vlm = models.find((m) => visionRe.test(m.id) && !nonChatRe.test(m.id));
     if (vlm) return vlm.id;
   }
 
   if (slot === 'coding') {
+    const preferredCoder = models.find(
+      (m) => /(deepseek|[-_]coder|\bcoder\b|reasoning|ultra|kimi)/i.test(m.id) && !nonChatRe.test(m.id),
+    );
+    if (preferredCoder) return preferredCoder.id;
     const coder = models.find((m) => codingRe.test(m.id) && !nonChatRe.test(m.id));
     if (coder) return coder.id;
   }
