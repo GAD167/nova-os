@@ -74,6 +74,7 @@ export interface NovaSettings {
   nvidiaModels: ProviderModels;
 
   firstByteTimeoutMs: number;
+  voiceSilenceMs: number;
 
   replyLanguage: ReplyLanguage;
   translatorTargetLang: string;
@@ -142,7 +143,21 @@ export interface FftBands {
 export type GestureEvent =
   | { type: 'orbit'; dx: number; dy: number }
   | { type: 'zoom'; delta: number }
+  | { type: 'explode'; delta: number }
+  | { type: 'point'; x: number; y: number }
+  | { type: 'fist_reset' }
   | { type: 'stop' }
   | { type: 'swipe'; direction: 'left' | 'right' }
   | { type: 'grab'; active: boolean; x: number; y: number }
   | { type: 'wave' };
+
+export type WorkbenchStyle = 'pbr' | 'hologram' | 'wireframe';
+export type SliceAxis = 'none' | 'x' | 'y' | 'z';
+export type TransformMode = 'off' | 'translate' | 'rotate' | 'scale';
+export type HardwarePrimitiveKind =
+  | 'pcb_board'
+  | 'sensor_pod'
+  | 'cylinder_motor'
+  | 'battery_pack'
+  | 'housing_box'
+  | 'connector_pin';

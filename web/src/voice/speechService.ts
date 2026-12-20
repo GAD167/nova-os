@@ -76,10 +76,11 @@ export function matchWakePhrase(rawTranscript: string): boolean {
 
 export interface SpeechCallbacks {
   onInterim?: (text: string) => void;
-  onFinal?: (text: string) => void;
+  onFinal?: (text: string, speechEndAtMs: number) => void;
   onWakePhrase?: (heard: string) => void;
   onWakeHeard?: (transcript: string) => void;
   onWakeStateChange?: (state: WakeEngineState, detail?: string) => void;
+  onFirstAudio?: (atMs: number) => void;
   onError?: (err: string) => void;
   onSpeakingChange?: (speaking: boolean) => void;
 }
@@ -100,7 +101,10 @@ export class SpeechService {
   private speaking = false;
   private preferredVoice = '';
   private speechRate = 1.04;
+  private silenceDebounceMs = 850;
+  private silenceTimer: number | null = null;
   private currentMood: NovaMood = 'calm';
+  private firstAudioReported = false;
   private readonly analyser: AudioAnalyser;
   private readonly callbacks: SpeechCallbacks;
 
@@ -145,8 +149,16 @@ export class SpeechService {
     }
   }
 
+  private clearSilenceTimer(): void {
+    if (this.silenceTimer !== null) {
+      window.clearTimeout(this.silenceTimer);
+      this.silenceTimer = null;
+    }
+  }
+
   private destroyActiveRecognition(): void {
     this.clearRestartTimer();
+    this.clearSilenceTimer();
     const rec = this.recognition;
     this.recognition = null;
     this.activeMode = 'none';
@@ -167,9 +179,16 @@ export class SpeechService {
     return window.speechSynthesis.getVoices();
   }
 
-  setVoiceConfig(voiceName: string, speechRate: number): void {
+  setVoiceConfig(voiceName: string, speechRate: number, silenceDebounceMs?: number): void {
     this.preferredVoice = voiceName;
     this.speechRate = Math.min(1.5, Math.max(0.75, speechRate));
+    if (silenceDebounceMs !== undefined && Number.isFinite(silenceDebounceMs)) {
+      this.silenceDebounceMs = Math.max(400, Math.min(2500, Math.round(silenceDebounceMs)));
+    }
+  }
+
+  resetTurnAudioTrace(): void {
+    this.firstAudioReported = false;
   }
 
   setMood(mood: NovaMood): void {
@@ -330,6 +349,9 @@ export class SpeechService {
       return false;
     }
 
+    // Pre-warm/resume AudioContext immediately on mic activation for zero playback lag
+    this.analyser.ensureContext();
+
     // Pause wake recognition cleanly before opening command mic (never two instances)
     this.destroyActiveRecognition();
     if (this.wakeDesired) {
@@ -337,25 +359,55 @@ export class SpeechService {
     }
 
     const rec = new Ctor();
-    rec.continuous = false;
+    rec.continuous = true;
     rec.interimResults = true;
     rec.lang = options?.lang ?? 'en-IN';
+
+    let committed = false;
+    let lastTranscript = '';
+    let lastResultAtMs = performance.now();
+
+    const commit = (text: string, speechEndAtMs: number) => {
+      const cleaned = text.trim();
+      if (committed || !cleaned) return;
+      committed = true;
+      this.clearSilenceTimer();
+      this.destroyActiveRecognition();
+      this.callbacks.onFinal?.(cleaned, speechEndAtMs);
+    };
 
     rec.onresult = (event) => {
       let interim = '';
       let finalText = '';
-      for (let i = event.resultIndex; i < event.results.length; i++) {
+      for (let i = 0; i < event.results.length; i++) {
         const res = event.results[i];
         const txt = res[0]?.transcript ?? '';
         if (res.isFinal) finalText += txt;
         else interim += txt;
       }
 
-      if (interim.trim()) this.callbacks.onInterim?.(interim.trim());
-      if (finalText.trim()) {
-        this.destroyActiveRecognition();
-        this.callbacks.onFinal?.(finalText.trim());
+      const combined = `${finalText} ${interim}`.trim();
+      if (!combined) return;
+      lastTranscript = combined;
+      lastResultAtMs = performance.now();
+
+      if (interim.trim() || finalText.trim()) {
+        this.callbacks.onInterim?.(combined);
       }
+
+      if (finalText.trim() && !interim.trim()) {
+        // Browser already marked utterance final: commit immediately!
+        commit(finalText.trim(), lastResultAtMs);
+        return;
+      }
+
+      // Fast silence debounce (~850ms default): avoid waiting 3-5s for Chrome's slow onend
+      this.clearSilenceTimer();
+      this.silenceTimer = window.setTimeout(() => {
+        if (!committed && lastTranscript.trim()) {
+          commit(lastTranscript, lastResultAtMs);
+        }
+      }, this.silenceDebounceMs);
     };
 
     rec.onerror = (event) => {
@@ -365,9 +417,15 @@ export class SpeechService {
     };
 
     rec.onend = () => {
+      const hadPending = !committed && lastTranscript.trim().length > 0;
       if (this.recognition === rec) {
         this.recognition = null;
         this.activeMode = 'none';
+      }
+      this.clearSilenceTimer();
+      if (hadPending) {
+        commit(lastTranscript, lastResultAtMs);
+        return;
       }
       this.resumeWakeIfDesired(350);
     };
@@ -431,6 +489,12 @@ export class SpeechService {
     const voice = this.pickVoice(next.lang);
     if (voice) utter.voice = voice;
 
+    utter.onstart = () => {
+      if (!this.firstAudioReported) {
+        this.firstAudioReported = true;
+        this.callbacks.onFirstAudio?.(performance.now());
+      }
+    };
     utter.onend = () => this.drainQueue();
     utter.onerror = () => this.drainQueue();
 

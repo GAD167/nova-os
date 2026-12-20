@@ -11,7 +11,9 @@ import {
 import {
   buildNovaSystemPrompt,
   buildTranslatorSystemPrompt,
+  classifyRoutingTier,
   inferFormFromPrompt,
+  type RoutingTier,
 } from '../brain/prompts';
 import {
   INVALID_HEADER_MESSAGE,
@@ -52,9 +54,34 @@ import {
   TranslatorSession,
   languageLabel,
 } from '../voice/translator';
+import {
+  HologramWorkbench,
+  type WorkbenchTelemetry,
+} from '../workbench/hologramWorkbench';
+import { renderWorkbenchPanel } from '../workbench/workbenchPanel';
+import {
+  createSkillPanelState,
+  renderSkillsPanel,
+} from '../skills/skillPanel';
+import { analyzeLocalZip } from '../skills/skillAnalyzer';
+import { compareSkillWithRegistry } from '../skills/skillRegistry';
 import { ICONS } from './icons';
 
-type DrawerTab = 'chat' | 'translator' | 'vision' | 'settings';
+type DrawerTab = 'chat' | 'workbench' | 'skills' | 'translator' | 'vision' | 'debug' | 'settings';
+
+interface LatencyTrace {
+  id: number;
+  source: 'voice' | 'typed' | 'fast_path';
+  prompt: string;
+  tier: RoutingTier;
+  tierReason: string;
+  provider?: string;
+  speechEndAt?: number;
+  transcriptCommittedAt: number;
+  llmRequestSentAt?: number;
+  firstTokenAt?: number;
+  firstAudioAt?: number;
+}
 
 interface ChatLogItem {
   role: 'user' | 'assistant' | 'error';
@@ -70,7 +97,13 @@ export class NovaApp {
     timeoutMs: this.settings.firstByteTimeoutMs,
   });
   private readonly translator = new TranslatorSession();
+  private readonly aetherCanvas: HTMLCanvasElement;
+  private readonly workbenchCanvas: HTMLCanvasElement;
   private readonly hologram: AetherFluxHologram;
+  private workbench: HologramWorkbench | null = null;
+  private workbenchActive = false;
+  private wbTelemetry: WorkbenchTelemetry | null = null;
+  private wbExportStatus = '';
   private readonly speech: SpeechService;
   private readonly clap: ClapEngine;
   private readonly gestures: GestureEngine;
@@ -94,6 +127,10 @@ export class NovaApp {
 
   private readonly history: ChatMessage[] = [];
   private readonly chatLog: ChatLogItem[] = [];
+  private readonly traces: LatencyTrace[] = [];
+  private traceCounter = 0;
+  private activeTrace: LatencyTrace | null = null;
+  private readonly skillState = createSkillPanelState();
   private fetchedModels: Partial<Record<ProviderId, ModelInfo[]>> = {};
   private calibrationStatus = '';
   private calibrationPct = 0;
@@ -125,13 +162,21 @@ export class NovaApp {
   private quickInputBar!: HTMLElement;
   private quickInputEl!: HTMLInputElement;
   private micBtn!: HTMLButtonElement;
+  private workbenchBtn!: HTMLButtonElement;
+  private dropBannerEl!: HTMLElement;
   private translatorBtn!: HTMLButtonElement;
   private gestureBtn!: HTMLButtonElement;
   private drawerBackdrop!: HTMLElement;
   private drawerEl!: HTMLElement;
   private drawerBodyEl!: HTMLElement;
 
-  constructor(canvas: HTMLCanvasElement, hudRoot: HTMLElement) {
+  constructor(
+    canvas: HTMLCanvasElement,
+    workbenchCanvas: HTMLCanvasElement,
+    hudRoot: HTMLElement,
+  ) {
+    this.aetherCanvas = canvas;
+    this.workbenchCanvas = workbenchCanvas;
     this.hudRoot = hudRoot;
     this.translator.sourceLang = this.settings.translatorSourceLang;
     this.translator.targetLang = this.settings.translatorTargetLang;
@@ -147,9 +192,9 @@ export class NovaApp {
 
     this.speech = new SpeechService(this.analyser, {
       onInterim: (text) => this.showTranscript(`“${text}…”`, false, false),
-      onFinal: (text) => {
+      onFinal: (text, speechEndAtMs) => {
         this.showTranscript(text, false, true);
-        void this.handleUserPrompt(text);
+        void this.handleUserPrompt(text, undefined, { source: 'voice', speechEndAtMs });
       },
       onWakePhrase: (heard) => {
         this.showHeard(`Wake! "${heard}"`);
@@ -163,6 +208,14 @@ export class NovaApp {
         this.wakeDetail = detail ?? '';
         this.updateWakePill();
       },
+      onFirstAudio: (atMs) => {
+        if (this.activeTrace && !this.activeTrace.firstAudioAt) {
+          this.activeTrace.firstAudioAt = atMs;
+          if (this.drawerOpen && this.activeDrawerTab === 'debug') {
+            this.renderDrawer();
+          }
+        }
+      },
       onError: (err) => this.showTranscript(err, true, true),
       onSpeakingChange: (speaking) => {
         if (!speaking && this.fsm.state === 'SPEAKING') {
@@ -171,7 +224,11 @@ export class NovaApp {
         }
       },
     });
-    this.speech.setVoiceConfig(this.settings.voiceName, this.settings.speechRate);
+    this.speech.setVoiceConfig(
+      this.settings.voiceName,
+      this.settings.speechRate,
+      this.settings.voiceSilenceMs,
+    );
 
     this.clap = new ClapEngine(this.fsm, {
       onDoubleClap: ({ gapMs }) => {
@@ -287,7 +344,69 @@ export class NovaApp {
     this.showTranscript('Stopped.', false, true);
   }
 
+  private ensureWorkbench(): HologramWorkbench {
+    if (!this.workbench) {
+      this.workbench = new HologramWorkbench(this.workbenchCanvas, {
+        onPartsChange: (_parts, telemetry) => {
+          this.wbTelemetry = telemetry;
+          this.updateTopPill();
+        },
+        onTelemetry: (telemetry) => {
+          this.wbTelemetry = telemetry;
+          this.updateTopPill();
+        },
+        onError: (msg) => this.showTranscript(msg, true, true),
+      });
+    }
+    return this.workbench;
+  }
+
+  private setWorkbenchMode(active: boolean): void {
+    this.workbenchActive = active;
+    this.workbenchBtn?.classList.toggle('active', active);
+    if (active) {
+      const wb = this.ensureWorkbench();
+      this.aetherCanvas.style.display = 'none';
+      this.workbenchCanvas.style.display = 'block';
+      wb.start();
+      this.openDrawer('workbench');
+      this.showTranscript('3D Hologram Workbench ready. Click or drag any part.', false, true);
+    } else {
+      this.workbench?.stop();
+      this.workbenchCanvas.style.display = 'none';
+      this.aetherCanvas.style.display = 'block';
+      this.updateTopPill();
+    }
+  }
+
   private handleGesture(event: GestureEvent): void {
+    if (this.workbenchActive && this.workbench) {
+      switch (event.type) {
+        case 'orbit':
+          this.workbench.orbitByGesture(event.dx * 0.7, event.dy * 0.55);
+          return;
+        case 'zoom':
+          this.workbench.zoomByGesture(event.delta);
+          return;
+        case 'explode':
+          this.workbench.adjustExplode(event.delta);
+          return;
+        case 'point': {
+          const hitName = this.workbench.pointAtNormalized(event.x, event.y);
+          if (hitName) this.pipLabelEl.textContent = `Point: ${hitName}`;
+          return;
+        }
+        case 'fist_reset':
+          this.workbench.resetAll();
+          this.showTranscript('Workbench reset (fist gesture).', false, true);
+          return;
+        case 'stop':
+          if (this.fsm.isInterruptible()) this.stopAllOutput('palm_stop_gesture');
+          return;
+      }
+      return;
+    }
+
     switch (event.type) {
       case 'orbit':
         this.hologram.orbitBy(event.dx, event.dy, true);
@@ -364,6 +483,7 @@ export class NovaApp {
 
         <nav class="dock" aria-label="NOVA Dock">
           <button class="dock-btn primary" id="btn-mic" title="Voice / Stop">${ICONS.mic()}</button>
+          <button class="dock-btn" id="btn-workbench" title="3D Hologram Workbench">${ICONS.box()}</button>
           <button class="dock-btn" id="btn-vision" title="Camera Vision AI">${ICONS.camera()}</button>
           <button class="dock-btn" id="btn-circle" title="Circle-to-Explain (Phase 3)">${ICONS.circle()}</button>
           <button class="dock-btn" id="btn-translator" title="Real-Time Translator">${ICONS.translator()}</button>
@@ -373,6 +493,8 @@ export class NovaApp {
         </nav>
       </div>
 
+      <div class="drop-banner" id="drop-banner">Drop .GLB / .GLTF / .OBJ / .STL to open in 3D Workbench</div>
+
       <div class="drawer-backdrop" id="drawer-backdrop"></div>
       <aside class="drawer" id="nova-drawer" aria-label="NOVA Side Drawer">
         <div class="drawer-header">
@@ -381,8 +503,11 @@ export class NovaApp {
         </div>
         <div class="drawer-tabs" role="tablist">
           <button class="tab-btn" data-tab="chat">Chat</button>
+          <button class="tab-btn" data-tab="workbench">3D Lab</button>
+          <button class="tab-btn" data-tab="skills">Skills</button>
           <button class="tab-btn" data-tab="translator">Translator</button>
           <button class="tab-btn" data-tab="vision">Vision</button>
+          <button class="tab-btn" data-tab="debug">Debug</button>
           <button class="tab-btn" data-tab="settings">Settings</button>
         </div>
         <div class="drawer-body" id="drawer-body"></div>
@@ -405,6 +530,8 @@ export class NovaApp {
     this.quickInputBar = this.hudRoot.querySelector('#nova-input-form')!;
     this.quickInputEl = this.hudRoot.querySelector('#nova-input')!;
     this.micBtn = this.hudRoot.querySelector('#btn-mic')!;
+    this.workbenchBtn = this.hudRoot.querySelector('#btn-workbench')!;
+    this.dropBannerEl = this.hudRoot.querySelector('#drop-banner')!;
     this.translatorBtn = this.hudRoot.querySelector('#btn-translator')!;
     this.gestureBtn = this.hudRoot.querySelector('#btn-gestures')!;
     this.drawerBackdrop = this.hudRoot.querySelector('#drawer-backdrop')!;
@@ -427,6 +554,55 @@ export class NovaApp {
         return;
       }
       this.triggerWake('mic_tap');
+    });
+
+    this.workbenchBtn.addEventListener('click', () => {
+      this.setWorkbenchMode(!this.workbenchActive);
+    });
+
+    // Global drag-and-drop for .glb / .gltf / .obj / .stl models
+    window.addEventListener('dragover', (e) => {
+      if (e.dataTransfer?.types.includes('Files')) {
+        e.preventDefault();
+        this.dropBannerEl.classList.add('visible');
+      }
+    });
+    window.addEventListener('dragleave', (e) => {
+      if (e.relatedTarget === null) {
+        this.dropBannerEl.classList.remove('visible');
+      }
+    });
+    window.addEventListener('drop', async (e) => {
+      e.preventDefault();
+      this.dropBannerEl.classList.remove('visible');
+      const file = e.dataTransfer?.files?.[0];
+      if (!file) return;
+      const ext = file.name.toLowerCase().split('.').pop() ?? '';
+      if (ext === 'zip') {
+        this.openDrawer('skills');
+        this.skillState.status = `Auditing ${file.name} locally (JSZip, read-only)…`;
+        this.renderDrawer();
+        try {
+          const rep = await analyzeLocalZip(file);
+          this.skillState.report = rep;
+          this.skillState.comparison = compareSkillWithRegistry(this.skillState.registry, rep);
+          this.skillState.status = `Audited ${file.name} (${rep.fileCount} files, ${rep.redFlags.length} flag(s)).`;
+          this.showTranscript(this.skillState.status, false, true);
+        } catch (err) {
+          this.skillState.status = err instanceof Error ? err.message : 'ZIP audit failed';
+          this.showTranscript(this.skillState.status, true, true);
+        }
+        this.renderDrawer();
+      } else if (['glb', 'gltf', 'obj', 'stl'].includes(ext)) {
+        if (!this.workbenchActive) this.setWorkbenchMode(true);
+        try {
+          await this.ensureWorkbench().loadModelFromFile(file, false);
+          this.showTranscript(`Loaded 3D model: ${file.name}`, false, true);
+          if (this.drawerOpen && this.activeDrawerTab === 'workbench') this.renderDrawer();
+        } catch (err) {
+          this.showTranscript(err instanceof Error ? err.message : '3D load failed', true, true);
+        }
+      }
     });
 
     this.hudRoot.querySelector('#btn-vision')!.addEventListener('click', () => {
@@ -624,7 +800,11 @@ export class NovaApp {
       this.brainBadgeEl.classList.remove('fallback');
     }
 
-    this.fpsEl.textContent = `${this.telemetry.fps} FPS · ${this.telemetry.tier.toUpperCase()}`;
+    if (this.workbenchActive && this.wbTelemetry) {
+      this.fpsEl.textContent = `${this.wbTelemetry.fps} FPS · 3D LAB`;
+    } else {
+      this.fpsEl.textContent = `${this.telemetry.fps} FPS · ${this.telemetry.tier.toUpperCase()}`;
+    }
   }
 
   private renderFormChip(): void {
@@ -671,10 +851,31 @@ export class NovaApp {
     this.stopVisionPreview();
   }
 
-  private async handleUserPrompt(prompt: string, imageDataUrl?: string): Promise<void> {
+  private async handleUserPrompt(
+    prompt: string,
+    imageDataUrl?: string,
+    meta?: { source?: 'voice' | 'typed'; speechEndAtMs?: number },
+  ): Promise<void> {
     this.speech.stopListening();
     this.speech.stopSpeaking();
+    this.speech.resetTurnAudioTrace();
     this.activeAbort?.abort();
+
+    const committedAt = performance.now();
+    const source = meta?.source ?? 'typed';
+    const routing = classifyRoutingTier(prompt);
+    const trace: LatencyTrace = {
+      id: ++this.traceCounter,
+      source,
+      prompt: prompt.slice(0, 80),
+      tier: routing.tier,
+      tierReason: routing.reason,
+      speechEndAt: meta?.speechEndAtMs,
+      transcriptCommittedAt: committedAt,
+    };
+    this.activeTrace = trace;
+    this.traces.unshift(trace);
+    if (this.traces.length > 20) this.traces.pop();
 
     const translatorMode = this.translator.active;
 
@@ -682,6 +883,11 @@ export class NovaApp {
     if (!translatorMode && !imageDataUrl) {
       const hit = matchLocalFastPath(prompt);
       if (hit) {
+        trace.source = 'fast_path';
+        trace.tier = 'FAST_CHAT';
+        trace.tierReason = `local_reflex_${hit.action}`;
+        trace.provider = 'local';
+        trace.firstTokenAt = performance.now();
         this.hologram.setForm(hit.form);
         this.renderFormChip();
         this.speech.setMood(hit.mood);
@@ -710,7 +916,7 @@ export class NovaApp {
         this.showTranscript(hit.reply, false, true);
         this.fsm.transition('SPEAKING', `fast_path_${hit.action}`);
         this.speech.speakQueue(hit.reply, 'en-IN', hit.mood);
-        if (this.drawerOpen && this.activeDrawerTab === 'chat') {
+        if (this.drawerOpen && (this.activeDrawerTab === 'chat' || this.activeDrawerTab === 'debug')) {
           this.renderDrawer();
         }
         return;
@@ -723,10 +929,10 @@ export class NovaApp {
     const inferredForm = inferFormFromPrompt(prompt);
     const slot: ModelSlot = imageDataUrl
       ? 'vision'
-      : inferredForm === 'coding'
+      : routing.tier === 'DEEP_CODING'
         ? 'coding'
         : 'fast';
-    const isCasual = !translatorMode && !imageDataUrl && inferredForm === 'ambient' && prompt.length < 90;
+    const isCasual = !translatorMode && !imageDataUrl && routing.tier === 'FAST_CHAT' && inferredForm === 'ambient' && prompt.length < 90;
 
     if (!translatorMode && !imageDataUrl) {
       this.hologram.setForm(inferredForm);
@@ -768,6 +974,7 @@ export class NovaApp {
     const speakLang = translatorMode ? this.translator.targetLang : 'en-IN';
 
     try {
+      trace.llmRequestSentAt = performance.now();
       const result = await streamChatCompletion({
         messages: contextMessages,
         slot,
@@ -776,9 +983,13 @@ export class NovaApp {
         signal: abort.signal,
         onBrainChange: (badge) => {
           this.activeBadge = badge;
+          trace.provider = `${badge.provider}:${badge.model}`;
           this.updateTopPill();
         },
         onToken: (delta) => {
+          if (!trace.firstTokenAt) {
+            trace.firstTokenAt = performance.now();
+          }
           rawAccum += delta;
           if (!formLocked || !moodLocked) {
             const parsed = parseResponseTags(rawAccum);
@@ -865,9 +1076,101 @@ export class NovaApp {
     });
 
     if (this.activeDrawerTab === 'chat') this.renderChatTab();
-    else if (this.activeDrawerTab === 'translator') this.renderTranslatorTab();
+    else if (this.activeDrawerTab === 'workbench') {
+      if (!this.workbenchActive) this.setWorkbenchMode(true);
+      const wb = this.ensureWorkbench();
+      renderWorkbenchPanel(
+        this.drawerBodyEl,
+        wb,
+        wb.getParts(),
+        wb.getTelemetry(),
+        this.wbExportStatus,
+        {
+          onAskNovaAboutPart: (partName, note, snapshotUrl, mode) => {
+            const q =
+              mode === 'improve'
+                ? `Inspect the selected 3D part "${partName}"${note ? ` (note: ${note})` : ''} in this model and suggest practical engineering improvements.`
+                : `What is the selected 3D part "${partName}"${note ? ` (note: ${note})` : ''} in this assembly, and what role does it play?`;
+            this.activeDrawerTab = 'chat';
+            this.renderDrawer();
+            void this.handleUserPrompt(q, snapshotUrl);
+          },
+          onStatus: (msg, isError) => this.showTranscript(msg, Boolean(isError), true),
+        },
+        () => {
+          if (this.drawerOpen && this.activeDrawerTab === 'workbench') this.renderDrawer();
+        },
+        (msg) => {
+          this.wbExportStatus = msg;
+        },
+      );
+    } else if (this.activeDrawerTab === 'skills') {
+      renderSkillsPanel(
+        this.drawerBodyEl,
+        this.skillState,
+        () => {
+          if (this.drawerOpen && this.activeDrawerTab === 'skills') this.renderDrawer();
+        },
+        (msg, isError) => this.showTranscript(msg, Boolean(isError), true),
+      );
+    } else if (this.activeDrawerTab === 'debug') {
+      this.renderDebugTab();
+    } else if (this.activeDrawerTab === 'translator') this.renderTranslatorTab();
     else if (this.activeDrawerTab === 'vision') this.renderVisionTab();
     else this.renderSettingsTab();
+  }
+
+  private renderDebugTab(): void {
+    const fmt = (ms: number | undefined) => (ms !== undefined ? `${Math.round(ms)} ms` : '—');
+    const rows =
+      this.traces.length === 0
+        ? `<div class="muted-note">Send a typed or voice message to inspect exact latency stages and routing tier (<code>FAST_CHAT</code> vs <code>DEEP_CODING</code>).</div>`
+        : this.traces
+            .map((t) => {
+              const speechToCommit =
+                t.speechEndAt !== undefined ? t.transcriptCommittedAt - t.speechEndAt : undefined;
+              const commitToReq =
+                t.llmRequestSentAt !== undefined
+                  ? t.llmRequestSentAt - t.transcriptCommittedAt
+                  : undefined;
+              const reqToToken =
+                t.firstTokenAt !== undefined && t.llmRequestSentAt !== undefined
+                  ? t.firstTokenAt - t.llmRequestSentAt
+                  : undefined;
+              const commitToAudio =
+                t.firstAudioAt !== undefined ? t.firstAudioAt - t.transcriptCommittedAt : undefined;
+              const tierColor = t.tier === 'DEEP_CODING' ? 'var(--amber)' : 'var(--emerald)';
+              return `
+                <div class="card">
+                  <div class="row-between">
+                    <span class="pill-badge" style="color:${tierColor};border-color:${tierColor}">${t.tier}</span>
+                    <span class="muted-note">${t.source.toUpperCase()} · ${escapeHtml(t.tierReason)}</span>
+                  </div>
+                  <div style="font-size:12px">“${escapeHtml(t.prompt)}”</div>
+                  <div class="muted-note" style="font-family:var(--font-mono);font-size:11px;line-height:1.6">
+                    provider: ${escapeHtml(t.provider ?? 'pending')}<br/>
+                    speech_end→commit: ${fmt(speechToCommit)} | commit→req: ${fmt(commitToReq)}<br/>
+                    req→first_token: ${fmt(reqToToken)} | commit→first_audio: ${fmt(commitToAudio)}
+                  </div>
+                </div>
+              `;
+            })
+            .join('');
+
+    this.drawerBodyEl.innerHTML = `
+      <div class="card">
+        <div class="row-between">
+          <span class="card-title">Latency &amp; Router Trace</span>
+          <button class="btn" id="btn-clear-traces">Clear</button>
+        </div>
+        <div class="muted-note">Voice silence commit: <strong>${this.settings.voiceSilenceMs} ms</strong> · First-byte timeout: <strong>${this.settings.firstByteTimeoutMs} ms</strong></div>
+      </div>
+      ${rows}
+    `;
+    this.drawerBodyEl.querySelector('#btn-clear-traces')?.addEventListener('click', () => {
+      this.traces.length = 0;
+      this.renderDrawer();
+    });
   }
 
   private renderChatTab(): void {
@@ -1308,6 +1611,10 @@ export class NovaApp {
         <label class="field">Browser Voice (Phase 2 upgrades to Edge-TTS Neural)
           <select id="cfg-voice">${voiceOpts}</select>
         </label>
+        <label class="field">Voice Silence Commit Delay (ms)
+          <input id="cfg-silence-ms" type="number" min="400" max="2500" step="50" value="${this.settings.voiceSilenceMs}" />
+          <span class="muted-note">Commits voice command after silence (default 850 ms — avoids 3–5 s Chrome hang).</span>
+        </label>
         <label class="field">Quality Tier
           <select id="cfg-quality">
             <option value="auto" ${this.settings.qualityTier === 'auto' ? 'selected' : ''}>Auto (scales down below 40 FPS)</option>
@@ -1410,6 +1717,10 @@ export class NovaApp {
         this.settings.firstByteTimeoutMs = Math.min(120_000, Math.round(rawTimeout));
         this.breaker.setTimeoutMs(this.settings.firstByteTimeoutMs);
       }
+      const rawSilence = Number(this.val('#cfg-silence-ms'));
+      if (Number.isFinite(rawSilence) && rawSilence >= 400) {
+        this.settings.voiceSilenceMs = Math.min(2500, Math.round(rawSilence));
+      }
       this.settings.replyLanguage = this.val('#cfg-lang') as NovaSettings['replyLanguage'];
       this.settings.voiceName = this.val('#cfg-voice');
       this.settings.qualityTier = this.val('#cfg-quality') as NovaSettings['qualityTier'];
@@ -1466,7 +1777,11 @@ export class NovaApp {
         return;
       }
       saveSettings(this.settings);
-      this.speech.setVoiceConfig(this.settings.voiceName, this.settings.speechRate);
+      this.speech.setVoiceConfig(
+        this.settings.voiceName,
+        this.settings.speechRate,
+        this.settings.voiceSilenceMs,
+      );
       this.hologram.setQualityTier(this.settings.qualityTier);
       this.updateTopPill();
       this.showTranscript('Settings saved locally.', false, true);

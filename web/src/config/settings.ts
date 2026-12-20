@@ -53,6 +53,7 @@ export const DEFAULT_SETTINGS: NovaSettings = {
   },
 
   firstByteTimeoutMs: 25_000,
+  voiceSilenceMs: 850,
 
   replyLanguage: 'english',
   translatorSourceLang: 'ta-IN',
@@ -160,6 +161,10 @@ export function loadSettings(): NovaSettings {
         typeof parsed.firstByteTimeoutMs === 'number' && Number.isFinite(parsed.firstByteTimeoutMs)
           ? Math.max(2_000, Math.min(120_000, Math.round(parsed.firstByteTimeoutMs)))
           : DEFAULT_SETTINGS.firstByteTimeoutMs,
+      voiceSilenceMs:
+        typeof parsed.voiceSilenceMs === 'number' && Number.isFinite(parsed.voiceSilenceMs)
+          ? Math.max(400, Math.min(2_500, Math.round(parsed.voiceSilenceMs)))
+          : DEFAULT_SETTINGS.voiceSilenceMs,
     };
   } catch {
     return structuredClone(DEFAULT_SETTINGS);

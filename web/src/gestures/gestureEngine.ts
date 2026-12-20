@@ -45,6 +45,24 @@ function isOpenPalm(lm: Landmark[]): boolean {
   );
 }
 
+function isIndexPoint(lm: Landmark[]): boolean {
+  return (
+    isFingerExtended(lm, 8, 6, 0) &&
+    !isFingerExtended(lm, 12, 10, 0) &&
+    !isFingerExtended(lm, 16, 14, 0) &&
+    !isFingerExtended(lm, 20, 18, 0)
+  );
+}
+
+function isClosedFist(lm: Landmark[]): boolean {
+  return (
+    !isFingerExtended(lm, 8, 6, 0) &&
+    !isFingerExtended(lm, 12, 10, 0) &&
+    !isFingerExtended(lm, 16, 14, 0) &&
+    !isFingerExtended(lm, 20, 18, 0)
+  );
+}
+
 /**
  * Decoupled ~18 FPS MediaPipe Hand Landmarker engine running locally on a 320x240 frame.
  * Features GPU -> CPU fallback, One-Euro Filter smoothing, and an optional 120x90
@@ -75,6 +93,8 @@ export class GestureEngine {
   private prevSpread: number | null = null;
   private palmHoldStartMs = 0;
   private palmStopFired = false;
+  private fistHoldStartMs = 0;
+  private fistResetFired = false;
   private lastSwipeMs = 0;
   private lastWaveMs = 0;
   private waveReversals = 0;
@@ -249,15 +269,21 @@ export class GestureEngine {
       return;
     }
 
-    // Gesture: 2-Hand Spread / Pinch -> Zoom hologram directly
+    // Gesture: 2-Hand Spread / Pinch -> Zoom OR 2-Hand Pinched Pull-Apart -> Exploded View
     if (hands.length >= 2) {
+      const bothPinched =
+        dist2D(hands[0][4], hands[0][8]) < 0.065 && dist2D(hands[1][4], hands[1][8]) < 0.065;
       const spreadRaw = dist2D(hands[0][9], hands[1][9]);
       const spread = this.fSpread.filter(spreadRaw, tSec);
-      this.setLabel('2-Hand Zoom');
+      this.setLabel(bothPinched ? '2-Hand Explode' : '2-Hand Zoom');
       if (this.prevSpread !== null) {
         const delta = spread - this.prevSpread;
         if (Math.abs(delta) > 0.003) {
-          this.callbacks.onGesture({ type: 'zoom', delta: delta * 7.5 });
+          if (bothPinched) {
+            this.callbacks.onGesture({ type: 'explode', delta: delta * 3.4 });
+          } else {
+            this.callbacks.onGesture({ type: 'zoom', delta: delta * 7.5 });
+          }
         }
       }
       this.prevSpread = spread;
@@ -272,7 +298,32 @@ export class GestureEngine {
     const y = this.fy.filter(rawY, tSec);
 
     const openPalm = isOpenPalm(lm);
+    const pointing = isIndexPoint(lm);
+    const fist = isClosedFist(lm);
     const pinchDist = dist2D(lm[4], lm[8]);
+
+    // Gesture: Closed Fist held >= 1000ms -> Reset camera & collapse explode
+    if (fist) {
+      if (this.fistHoldStartMs === 0) {
+        this.fistHoldStartMs = nowMs;
+      } else if (!this.fistResetFired && nowMs - this.fistHoldStartMs >= 1000) {
+        this.fistResetFired = true;
+        this.setLabel('Fist Reset');
+        this.callbacks.onGesture({ type: 'fist_reset' });
+      }
+    } else {
+      this.fistHoldStartMs = 0;
+      this.fistResetFired = false;
+    }
+
+    // Gesture: Index-finger point -> highlight hovered 3D part
+    if (pointing) {
+      this.setLabel('Point Inspect');
+      this.callbacks.onGesture({ type: 'point', x: 1 - lm[8].x, y: lm[8].y });
+      this.prevX = x;
+      this.prevY = y;
+      return;
+    }
 
     // Gesture: Index + Thumb Pinch -> Pinch Rotate + gentle grab
     if (pinchDist < 0.055) {
