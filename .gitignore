@@ -5,6 +5,9 @@
 *.pem
 *.key
 secrets.json
+.pairing_token
+*.pairing_token
+companion-win/.pairing_token
 
 # Node / Web
 node_modules/

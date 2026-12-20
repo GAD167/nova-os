@@ -5,7 +5,19 @@ import { VitePWA } from 'vite-plugin-pwa';
 // Prefer IPv4 so Node's HTTP proxy doesn't stall on broken/slow IPv6 routes
 dns.setDefaultResultOrder('ipv4first');
 
+function normalizeBase(raw?: string): string {
+  const trimmed = (raw ?? '/').trim();
+  if (!trimmed || trimmed === '/') return '/';
+  const withLeading = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+  return withLeading.endsWith('/') ? withLeading : `${withLeading}/`;
+}
+
+// Defaults to '/' for local companion-win builds (http://127.0.0.1:8765/).
+// Set VITE_BASE_PATH=/nova-os/ for GitHub Pages subpath deployment.
+const base = normalizeBase(process.env.VITE_BASE_PATH);
+
 export default defineConfig({
+  base,
   server: {
     port: 5173,
     host: true,
@@ -49,6 +61,8 @@ export default defineConfig({
   },
   plugins: [
     VitePWA({
+      base,
+      scope: base,
       registerType: 'autoUpdate',
       manifestFilename: 'manifest.json',
       includeAssets: ['icons/nova-icon.svg', 'icons/nova-192.png', 'icons/nova-512.png'],
@@ -60,8 +74,8 @@ export default defineConfig({
         background_color: '#03060c',
         display: 'standalone',
         orientation: 'any',
-        start_url: '/',
-        scope: '/',
+        start_url: base,
+        scope: base,
         icons: [
           {
             src: 'icons/nova-192.png',
