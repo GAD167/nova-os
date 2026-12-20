@@ -19,8 +19,10 @@ import sys
 from pathlib import Path
 from typing import Set
 
-from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from media.captions import transcribe_for_captions
@@ -31,21 +33,35 @@ from media.ffmpeg_engine import (
     VALID_TRANSITIONS,
     generate_viral_ass_subtitles,
 )
+from skill_manager import load_registry
 
 BASE_DIR = Path(__file__).resolve().parent
+WEB_DIST_DIR = BASE_DIR.parent / "web" / "dist"
 OVERLAY_SCRIPT = BASE_DIR / "circle_overlay.py"
 PHOTO_WORKER_SCRIPT = BASE_DIR / "media" / "photo_worker.py"
 EXPORTS_DIR = BASE_DIR / "exports"
 ALLOWLISTED_PROJECT_DIR = Path(os.getenv("NOVA_PROJECT_DIR", str(BASE_DIR.parent))).resolve()
 PAIRING_TOKEN = os.getenv("NOVA_PAIRING_TOKEN") or secrets.token_urlsafe(24)
 
-app = FastAPI(title="NOVA OS Companion Bridge", version="0.2.0")
+UPSTREAM_PROVIDERS = {
+    "freeai": "https://www.freeai.com/api",
+    "nvidia": "https://integrate.api.nvidia.com",
+    "groq": "https://api.groq.com/openai",
+    "openrouter": "https://openrouter.ai/api",
+}
+
+app = FastAPI(title="NOVA OS Companion Bridge", version="1.0.0")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origins=[
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        "http://127.0.0.1:8765",
+        "http://localhost:8765",
+    ],
     allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization", "X-Nova-Token"],
+    allow_headers=["Content-Type", "Authorization", "X-Nova-Token", "X-Groq-Key"],
 )
 
 ws_clients: Set[WebSocket] = set()
@@ -246,6 +262,103 @@ async def media_photo(
     if proc.returncode != 0 or not payload.get("ok"):
         raise HTTPException(status_code=500, detail=payload.get("error", "Photo worker failed"))
     return payload
+
+
+class EdgeTtsRequest(BaseModel):
+    text: str
+    voice: str = "en-IN-NeerjaNeural"
+    rate: str = "+4%"
+
+
+@app.api_route("/proxy/{provider}/{subpath:path}", methods=["GET", "POST", "OPTIONS"])
+async def proxy_llm(provider: str, subpath: str, request: Request):
+    """CORS-free unbuffered SSE proxy for FreeAI, NVIDIA NIM, Groq, and OpenRouter."""
+    base = UPSTREAM_PROVIDERS.get(provider.lower())
+    if not base:
+        raise HTTPException(status_code=404, detail=f"Unknown provider: {provider}")
+
+    import httpx  # type: ignore
+
+    url = f"{base}/{subpath.lstrip('/')}"
+    fwd_headers = {"Accept-Encoding": "identity"}
+    auth = request.headers.get("authorization")
+    if auth:
+        fwd_headers["Authorization"] = auth
+    ctype = request.headers.get("content-type")
+    if ctype:
+        fwd_headers["Content-Type"] = ctype
+
+    body = await request.body() if request.method == "POST" else None
+    client = httpx.AsyncClient(timeout=httpx.Timeout(30.0, read=120.0))
+    req_obj = client.build_request(request.method, url, headers=fwd_headers, content=body)
+    resp = await client.send(req_obj, stream=True)
+
+    async def stream_body():
+        try:
+            async for chunk in resp.aiter_raw():
+                yield chunk
+        finally:
+            await resp.aclose()
+            await client.aclose()
+
+    out_headers = {}
+    if "text/event-stream" in resp.headers.get("content-type", ""):
+        out_headers["Cache-Control"] = "no-cache, no-transform"
+        out_headers["X-Accel-Buffering"] = "no"
+
+    return StreamingResponse(
+        stream_body(),
+        status_code=resp.status_code,
+        media_type=resp.headers.get("content-type", "application/json"),
+        headers=out_headers,
+    )
+
+
+@app.post("/tts/edge")
+async def tts_edge(req: EdgeTtsRequest, x_nova_token: str | None = Header(default=None)):
+    """Free Microsoft Neural TTS stream via edge-tts (graceful 501 if not installed)."""
+    _verify_token(x_nova_token)
+    try:
+        import edge_tts  # type: ignore
+    except ImportError:
+        raise HTTPException(
+            status_code=501,
+            detail="edge-tts not installed. Run: pip install edge-tts",
+        )
+
+    communicate = edge_tts.Communicate(req.text.strip(), req.voice, rate=req.rate)
+
+    async def audio_stream():
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                yield chunk["data"]
+
+    return StreamingResponse(audio_stream(), media_type="audio/mpeg")
+
+
+@app.get("/plugins/registry")
+async def plugins_registry(x_nova_token: str | None = Header(default=None)) -> dict:
+    _verify_token(x_nova_token)
+    return load_registry()
+
+
+# Mount built production PWA bundle (`web/dist`) directly so laptop users never need `npm run dev`.
+if WEB_DIST_DIR.exists():
+    assets_dir = WEB_DIST_DIR / "assets"
+    if assets_dir.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="nova-assets")
+    icons_dir = WEB_DIST_DIR / "icons"
+    if icons_dir.exists():
+        app.mount("/icons", StaticFiles(directory=str(icons_dir)), name="nova-icons")
+
+    @app.get("/{full_path:path}")
+    async def serve_spa(full_path: str):
+        if full_path.startswith(("proxy/", "tts/", "plugins/", "vision/", "git/", "media/", "ws", "health")):
+            raise HTTPException(status_code=404, detail="API route not found")
+        candidate = (WEB_DIST_DIR / full_path).resolve()
+        if full_path and str(candidate).startswith(str(WEB_DIST_DIR.resolve())) and candidate.is_file():
+            return FileResponse(str(candidate))
+        return FileResponse(str(WEB_DIST_DIR / "index.html"))
 
 
 def _register_global_hotkey() -> None:

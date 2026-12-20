@@ -1,3 +1,4 @@
+import { resolveAutoBackend } from '../config/platform';
 import { isValidHeaderValue } from '../config/settings';
 import type {
   ActiveBrainBadge,
@@ -80,14 +81,25 @@ function trimTrailingSlash(url: string): string {
 }
 
 export function resolveFreeAiBaseUrl(settings: NovaSettings): string {
+  const auto = resolveAutoBackend({ relayWorkerUrl: settings.relayWorkerUrl });
+  if (auto.platform === 'android' && auto.useRelay) {
+    return auto.freeAiBaseUrl;
+  }
   if (settings.freeAiRouteMode === 'proxy' && settings.freeAiProxyUrl.trim()) {
     const base = trimTrailingSlash(settings.freeAiProxyUrl);
     return base.endsWith('/v1') ? base : `${base}/v1`;
+  }
+  if (settings.freeAiRouteMode === 'proxy') {
+    return auto.freeAiBaseUrl;
   }
   return FREEAI_DIRECT_URL;
 }
 
 export function resolveNvidiaBaseUrl(settings: NovaSettings): string {
+  const auto = resolveAutoBackend({ relayWorkerUrl: settings.relayWorkerUrl });
+  if (auto.platform === 'android' && auto.useRelay) {
+    return auto.nvidiaBaseUrl;
+  }
   if (settings.nvidiaRouteMode === 'companion' && settings.companionProxyUrl.trim()) {
     const base = trimTrailingSlash(settings.companionProxyUrl);
     return base.endsWith('/v1') ? base : `${base}/v1`;
@@ -95,6 +107,9 @@ export function resolveNvidiaBaseUrl(settings: NovaSettings): string {
   if (settings.nvidiaRouteMode === 'relay' && settings.relayWorkerUrl.trim()) {
     const base = trimTrailingSlash(settings.relayWorkerUrl);
     return base.endsWith('/v1') ? base : `${base}/v1`;
+  }
+  if (settings.nvidiaRouteMode === 'companion') {
+    return auto.nvidiaBaseUrl;
   }
   return NVIDIA_DIRECT_URL;
 }

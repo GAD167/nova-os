@@ -1,0 +1,7 @@
+name = "nova-os-relay"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+
+[vars]
+ALLOWED_ORIGIN = "*"
+# Optional: set a secret token via `npx wrangler secret put RELAY_TOKEN`

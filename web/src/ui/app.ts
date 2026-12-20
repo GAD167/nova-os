@@ -25,6 +25,7 @@ import {
   resolveSelectableModels,
   streamChatCompletion,
 } from '../brain/providers';
+import { detectPlatform } from '../config/platform';
 import {
   isValidHeaderValue,
   loadSettings,
@@ -154,6 +155,7 @@ export class NovaApp {
   private visionFacingMode: 'environment' | 'user' = 'environment';
   private visionMeta = '';
   private visionSlotFetchStatus = '';
+  private deferredInstallPrompt: { prompt: () => Promise<void>; userChoice: Promise<{ outcome: string }> } | null = null;
   private fetchedModels: Partial<Record<ProviderId, ModelInfo[]>> = {};
   private calibrationStatus = '';
   private calibrationPct = 0;
@@ -310,6 +312,18 @@ export class NovaApp {
       window.removeEventListener('pointerdown', autoArmOnFirstGesture);
     };
     window.addEventListener('pointerdown', autoArmOnFirstGesture, { once: true });
+
+    // Capture PWA install prompt (Windows Chrome/Edge & Android Chrome)
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      this.deferredInstallPrompt = e as unknown as {
+        prompt: () => Promise<void>;
+        userChoice: Promise<{ outcome: string }>;
+      };
+      if (this.drawerOpen && this.activeDrawerTab === 'settings') {
+        this.renderDrawer();
+      }
+    });
 
     // Register subtle keyboard shortcuts
     window.addEventListener('keydown', (e) => {
@@ -1694,6 +1708,19 @@ export class NovaApp {
     this.drawerBodyEl.innerHTML = `
       <div class="card">
         <div class="row-between">
+          <span class="card-title">App &amp; Platform Packaging</span>
+          <span class="pill-badge">${detectPlatform().toUpperCase()}</span>
+        </div>
+        <div class="muted-note">Auto-routing uses local <code>127.0.0.1:8765</code> on Windows Laptop and falls back to your Cloudflare Worker Relay URL on Android.</div>
+        <div class="row">
+          <button class="btn primary" id="btn-install-pwa" ${this.deferredInstallPrompt ? '' : 'disabled'}>
+            ${this.deferredInstallPrompt ? 'Install NOVA App' : 'Install via Browser Menu'}
+          </button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row-between">
           <span class="card-title">Primary Brain — FreeAI</span>
           <span class="muted-note">${escapeHtml(redactKeyStatus(this.settings.freeAiApiKey))}</span>
         </div>
@@ -1913,6 +1940,19 @@ export class NovaApp {
         this.renderFormChip();
         this.renderDrawer();
       });
+    });
+
+    this.drawerBodyEl.querySelector('#btn-install-pwa')?.addEventListener('click', async () => {
+      if (!this.deferredInstallPrompt) return;
+      await this.deferredInstallPrompt.prompt();
+      const choice = await this.deferredInstallPrompt.userChoice;
+      this.deferredInstallPrompt = null;
+      this.showTranscript(
+        choice.outcome === 'accepted' ? 'NOVA App installed!' : 'Install dismissed.',
+        false,
+        true,
+      );
+      this.renderDrawer();
     });
 
     this.drawerBodyEl.querySelector('#btn-clear-freeai-key')?.addEventListener('click', () => {

@@ -50,22 +50,36 @@ export default defineConfig({
   plugins: [
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['icons/nova-icon.svg'],
+      manifestFilename: 'manifest.json',
+      includeAssets: ['icons/nova-icon.svg', 'icons/nova-192.png', 'icons/nova-512.png'],
       manifest: {
         name: 'NOVA OS',
         short_name: 'NOVA',
-        description: 'AETHER-FLUX voice, vision, and gesture AI operating shell',
+        description: 'AETHER-FLUX voice, vision, 3D hologram, and coding AI shell',
         theme_color: '#03060c',
         background_color: '#03060c',
         display: 'standalone',
         orientation: 'any',
         start_url: '/',
+        scope: '/',
         icons: [
+          {
+            src: 'icons/nova-192.png',
+            sizes: '192x192',
+            type: 'image/png',
+            purpose: 'any maskable',
+          },
+          {
+            src: 'icons/nova-512.png',
+            sizes: '512x512',
+            type: 'image/png',
+            purpose: 'any maskable',
+          },
           {
             src: 'icons/nova-icon.svg',
             sizes: 'any',
             type: 'image/svg+xml',
-            purpose: 'any maskable',
+            purpose: 'any',
           },
         ],
       },

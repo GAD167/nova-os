@@ -1,27 +1,26 @@
 import type { NovaSettings } from '../types/nova';
+import { detectPlatform, isViteDevHost } from './platform';
 
 const STORAGE_KEY = 'nova_os_settings_v1';
 
 export function getDefaultFreeAiProxyUrl(): string {
-  if (
-    typeof window !== 'undefined' &&
-    Boolean(import.meta.env?.DEV) &&
-    (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
-  ) {
+  if (isViteDevHost()) {
     return '/api/freeai/v1';
   }
-  return 'http://127.0.0.1:8765/proxy/freeai';
+  if (detectPlatform() === 'android') {
+    return '';
+  }
+  return 'http://127.0.0.1:8765/proxy/freeai/v1';
 }
 
 export function getDefaultCompanionProxyUrl(): string {
-  if (
-    typeof window !== 'undefined' &&
-    Boolean(import.meta.env?.DEV) &&
-    (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
-  ) {
+  if (isViteDevHost()) {
     return '/api/nvidia/v1';
   }
-  return 'http://127.0.0.1:8765/proxy/nvidia';
+  if (detectPlatform() === 'android') {
+    return '';
+  }
+  return 'http://127.0.0.1:8765/proxy/nvidia/v1';
 }
 
 export const DEFAULT_SETTINGS: NovaSettings = {
