@@ -15,7 +15,9 @@ import {
 import {
   INVALID_HEADER_MESSAGE,
   fetchAvailableModels,
+  pickPreferredModel,
   resolveNvidiaBaseUrl,
+  resolveSelectableModels,
   streamChatCompletion,
 } from '../brain/providers';
 import {
@@ -929,8 +931,32 @@ export class NovaApp {
   }
 
   private renderSettingsTab(): void {
-    const nimModels = this.fetchedModels.nvidia ?? [];
-    const modelDatalist = nimModels.map((m) => `<option value="${escapeHtml(m.id)}"></option>`).join('');
+    const nimModels = resolveSelectableModels(this.fetchedModels.nvidia ?? []);
+    const renderModelOptions = (selectedId: string): string => {
+      const optStyle = 'style="background-color:#0f172a;color:#f8fafc;"';
+      if (nimModels.length === 0) {
+        const current = selectedId.trim();
+        return current
+          ? `<option ${optStyle} value="${escapeHtml(current)}" selected>${escapeHtml(current)} (manual — fetch to load all)</option>`
+          : `<option ${optStyle} value="">Fetch available models first…</option>`;
+      }
+      const inList = nimModels.some((m) => m.id === selectedId);
+      const customOpt =
+        selectedId.trim() && !inList
+          ? `<option ${optStyle} value="${escapeHtml(selectedId)}" selected>${escapeHtml(selectedId)} (custom / retired)</option>`
+          : '';
+      return (
+        customOpt +
+        nimModels
+          .map(
+            (m) =>
+              `<option ${optStyle} value="${escapeHtml(m.id)}" ${m.id === selectedId ? 'selected' : ''}>${escapeHtml(m.id)}</option>`,
+          )
+          .join('')
+      );
+    };
+    const modelCountLabel =
+      nimModels.length > 0 ? ` (${nimModels.length} fetched)` : '';
     const voices = this.speech.listVoices();
     const voiceOpts = [
       `<option value="">Auto (Best Natural)</option>`,
@@ -945,8 +971,6 @@ export class NovaApp {
     ).join('');
 
     this.drawerBodyEl.innerHTML = `
-      <datalist id="nim-models-list">${modelDatalist}</datalist>
-
       <div class="card">
         <div class="row-between">
           <span class="card-title">Primary Brain — NVIDIA NIM</span>
@@ -976,14 +1000,23 @@ export class NovaApp {
           <button class="btn primary" id="btn-fetch-models">Fetch Available Models</button>
           <span class="muted-note" id="models-status">${escapeHtml(this.modelFetchStatus)}</span>
         </div>
-        <label class="field">Fast Voice / Chat Model
-          <input id="cfg-nv-fast" list="nim-models-list" value="${escapeHtml(this.settings.nvidiaModels.fast)}" />
+        <label class="field">Fast Voice / Chat Model${escapeHtml(modelCountLabel)}
+          <div class="model-picker">
+            <select id="cfg-nv-fast-select" class="model-select" style="background-color:#0f172a;color:#f8fafc;">${renderModelOptions(this.settings.nvidiaModels.fast)}</select>
+            <input id="cfg-nv-fast" type="text" value="${escapeHtml(this.settings.nvidiaModels.fast)}" placeholder="Or type model ID manually…" autocomplete="off" spellcheck="false" />
+          </div>
         </label>
-        <label class="field">Deep Coding / Reasoning Model
-          <input id="cfg-nv-coding" list="nim-models-list" value="${escapeHtml(this.settings.nvidiaModels.coding)}" />
+        <label class="field">Deep Coding / Reasoning Model${escapeHtml(modelCountLabel)}
+          <div class="model-picker">
+            <select id="cfg-nv-coding-select" class="model-select" style="background-color:#0f172a;color:#f8fafc;">${renderModelOptions(this.settings.nvidiaModels.coding)}</select>
+            <input id="cfg-nv-coding" type="text" value="${escapeHtml(this.settings.nvidiaModels.coding)}" placeholder="Or type model ID manually…" autocomplete="off" spellcheck="false" />
+          </div>
         </label>
-        <label class="field">Vision Model (VLM)
-          <input id="cfg-nv-vision" list="nim-models-list" value="${escapeHtml(this.settings.nvidiaModels.vision)}" />
+        <label class="field">Vision Model (VLM)${escapeHtml(modelCountLabel)}
+          <div class="model-picker">
+            <select id="cfg-nv-vision-select" class="model-select" style="background-color:#0f172a;color:#f8fafc;">${renderModelOptions(this.settings.nvidiaModels.vision)}</select>
+            <input id="cfg-nv-vision" type="text" value="${escapeHtml(this.settings.nvidiaModels.vision)}" placeholder="Or type model ID manually…" autocomplete="off" spellcheck="false" />
+          </div>
         </label>
       </div>
 
@@ -1137,6 +1170,33 @@ export class NovaApp {
       return { ok: true };
     };
 
+    // Two-way sync between each dark-mode <select> dropdown and manual text input
+    const saveBtn = this.drawerBodyEl.querySelector<HTMLButtonElement>('#btn-save-settings');
+    const modelSlots: Array<{ slot: ModelSlot; selectId: string; inputId: string }> = [
+      { slot: 'fast', selectId: '#cfg-nv-fast-select', inputId: '#cfg-nv-fast' },
+      { slot: 'coding', selectId: '#cfg-nv-coding-select', inputId: '#cfg-nv-coding' },
+      { slot: 'vision', selectId: '#cfg-nv-vision-select', inputId: '#cfg-nv-vision' },
+    ];
+    for (const { slot, selectId, inputId } of modelSlots) {
+      const sel = this.drawerBodyEl.querySelector<HTMLSelectElement>(selectId);
+      const inp = this.drawerBodyEl.querySelector<HTMLInputElement>(inputId);
+      if (sel && inp) {
+        sel.addEventListener('change', () => {
+          inp.value = sel.value;
+          this.settings.nvidiaModels[slot] = sel.value.trim();
+          if (saveBtn) saveBtn.disabled = false;
+        });
+        inp.addEventListener('input', () => {
+          const typed = inp.value.trim();
+          this.settings.nvidiaModels[slot] = typed;
+          if (Array.from(sel.options).some((opt) => opt.value === typed)) {
+            sel.value = typed;
+          }
+          if (saveBtn) saveBtn.disabled = false;
+        });
+      }
+    }
+
     this.drawerBodyEl.querySelector('#btn-save-settings')?.addEventListener('click', () => {
       const check = readInputs();
       if (!check.ok) {
@@ -1166,7 +1226,29 @@ export class NovaApp {
       try {
         const list = await fetchAvailableModels('nvidia', this.settings);
         this.fetchedModels.nvidia = list;
-        this.modelFetchStatus = `Loaded ${list.length} models`;
+
+        const autoSelected: string[] = [];
+        const slots: ModelSlot[] = ['fast', 'coding', 'vision'];
+        for (const slot of slots) {
+          const prev = this.settings.nvidiaModels[slot];
+          const picked = pickPreferredModel(list, slot, prev);
+          if (picked && picked !== prev) {
+            this.settings.nvidiaModels[slot] = picked;
+            autoSelected.push(`${slot} → ${picked}`);
+          }
+        }
+
+        if (autoSelected.length > 0) {
+          saveSettings(this.settings);
+          this.modelFetchStatus = `Loaded ${list.length} models · Auto-selected ${autoSelected.length} active slot(s)`;
+          this.showTranscript(
+            `Loaded ${list.length} models. Auto-selected: ${autoSelected.join(', ')}`,
+            false,
+            true,
+          );
+        } else {
+          this.modelFetchStatus = `Loaded ${list.length} models`;
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Fetch failed';
         this.modelFetchStatus = msg;

@@ -1,0 +1,40 @@
+import { describe, expect, it } from 'vitest';
+import { pickPreferredModel, resolveSelectableModels } from '../src/brain/providers';
+import type { ModelInfo } from '../src/types/nova';
+
+const SAMPLE_MODELS: ModelInfo[] = [
+  { id: 'bigcode/starcoder2-15b' },
+  { id: 'meta/llama-3.2-11b-vision-instruct' },
+  { id: 'meta/llama-3.3-70b-instruct' },
+  { id: 'nvidia/nv-embedqa-e5-v5' },
+  { id: 'qwen/qwen3-coder-480b' },
+];
+
+describe('model selection helpers', () => {
+  it('falls back to all fetched models when a filter excludes everything', () => {
+    const filtered = resolveSelectableModels(SAMPLE_MODELS, (m) => m.id.includes('nonexistent'));
+    expect(filtered).toEqual(SAMPLE_MODELS);
+    expect(filtered.length).toBe(5);
+  });
+
+  it('keeps saved model if it is still available', () => {
+    expect(pickPreferredModel(SAMPLE_MODELS, 'fast', 'meta/llama-3.3-70b-instruct')).toBe(
+      'meta/llama-3.3-70b-instruct',
+    );
+  });
+
+  it('auto-selects best slot model when saved model is empty or retired', () => {
+    expect(pickPreferredModel(SAMPLE_MODELS, 'fast', 'retired/old-model')).toBe(
+      'meta/llama-3.3-70b-instruct',
+    );
+    expect(pickPreferredModel(SAMPLE_MODELS, 'coding', '')).toBe('bigcode/starcoder2-15b');
+    expect(pickPreferredModel(SAMPLE_MODELS, 'vision', 'retired/old-vlm')).toBe(
+      'meta/llama-3.2-11b-vision-instruct',
+    );
+  });
+
+  it('falls back to the very first model when no instruct/chat keywords match', () => {
+    const minimal: ModelInfo[] = [{ id: 'vendor/alpha-1' }, { id: 'vendor/beta-2' }];
+    expect(pickPreferredModel(minimal, 'fast', '')).toBe('vendor/alpha-1');
+  });
+});

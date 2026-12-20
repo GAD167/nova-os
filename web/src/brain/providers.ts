@@ -101,6 +101,62 @@ export function getProviderApiKey(provider: ProviderId, settings: NovaSettings):
   return settings.openRouterApiKey.trim();
 }
 
+export function resolveSelectableModels(
+  models: ModelInfo[],
+  filter?: (model: ModelInfo) => boolean,
+): ModelInfo[] {
+  if (!filter) return models;
+  const filtered = models.filter(filter);
+  return filtered.length > 0 ? filtered : models;
+}
+
+/**
+ * Picks the best valid model from a fetched list for a given slot.
+ * Keeps `currentModel` if it is non-empty and still present; otherwise auto-selects
+ * the first matching instruct/chat/slot model (falling back to the first fetched model).
+ */
+export function pickPreferredModel(
+  models: ModelInfo[],
+  slot: ModelSlot,
+  currentModel: string,
+): string {
+  const trimmed = currentModel.trim();
+  if (models.length === 0) return trimmed;
+  if (trimmed && models.some((m) => m.id === trimmed)) {
+    return trimmed;
+  }
+
+  const nonChatRe = /(embed|rerank|reward|guard|parse|ocr|clip|whisper|tts|audio)/i;
+  const instructChatRe = /(instruct|chat|llama|qwen|gemma|mistral|nemotron)/i;
+  const codingRe = /(code|coder|deepseek|starcoder|qwen|nemotron|instruct|chat)/i;
+  const visionRe = /(vision|-vl\b|_vl\b|vl-|vlm|multimodal|paligemma|neva|vila|kosmos|pixtral|llava)/i;
+
+  if (slot === 'vision') {
+    const vlm = models.find((m) => visionRe.test(m.id));
+    if (vlm) return vlm.id;
+  }
+
+  if (slot === 'coding') {
+    const coder = models.find((m) => codingRe.test(m.id) && !nonChatRe.test(m.id));
+    if (coder) return coder.id;
+  }
+
+  if (slot === 'fast') {
+    const textChat = models.find(
+      (m) => instructChatRe.test(m.id) && !nonChatRe.test(m.id) && !visionRe.test(m.id),
+    );
+    if (textChat) return textChat.id;
+  }
+
+  const chat = models.find((m) => instructChatRe.test(m.id) && !nonChatRe.test(m.id));
+  if (chat) return chat.id;
+
+  const anyInstruct = models.find((m) => /(instruct|chat)/i.test(m.id));
+  if (anyInstruct) return anyInstruct.id;
+
+  return models[0].id;
+}
+
 export async function fetchAvailableModels(
   provider: ProviderId,
   settings: NovaSettings,
