@@ -13,11 +13,18 @@ import {
   inferFormFromPrompt,
 } from '../brain/prompts';
 import {
+  INVALID_HEADER_MESSAGE,
   fetchAvailableModels,
   resolveNvidiaBaseUrl,
   streamChatCompletion,
 } from '../brain/providers';
-import { loadSettings, redactKeyStatus, saveSettings } from '../config/settings';
+import {
+  isValidHeaderValue,
+  loadSettings,
+  redactKeyStatus,
+  resolveSecretUpdate,
+  saveSettings,
+} from '../config/settings';
 import { GestureEngine } from '../gestures/gestureEngine';
 import { AetherFluxHologram, type HologramTelemetry } from '../hologram/aetherFlux';
 import { FORM_CONFIGS } from '../hologram/forms';
@@ -946,7 +953,10 @@ export class NovaApp {
           <span class="muted-note">${escapeHtml(redactKeyStatus(this.settings.nvidiaApiKey))}</span>
         </div>
         <label class="field">NVIDIA NIM API Key (stored locally only)
-          <input id="cfg-nv-key" type="password" value="${escapeHtml(this.settings.nvidiaApiKey)}" placeholder="nvapi-..." />
+          <div class="row" style="flex-wrap:nowrap">
+            <input id="cfg-nv-key" type="password" value="" autocomplete="off" spellcheck="false" placeholder="${this.settings.nvidiaApiKey ? 'Saved — leave blank to keep or paste new key' : 'nvapi-...'}" style="flex:1" />
+            ${this.settings.nvidiaApiKey ? `<button class="btn danger" type="button" id="btn-clear-nv-key">Clear</button>` : ''}
+          </div>
         </label>
         <label class="field">CORS Route Mode
           <select id="cfg-route-mode">
@@ -980,13 +990,19 @@ export class NovaApp {
       <div class="card">
         <div class="card-title">Circuit-Breaker Free Fallbacks</div>
         <label class="field">Backup 1 — Groq API Key (${escapeHtml(redactKeyStatus(this.settings.groqApiKey))})
-          <input id="cfg-groq-key" type="password" value="${escapeHtml(this.settings.groqApiKey)}" placeholder="gsk_..." />
+          <div class="row" style="flex-wrap:nowrap">
+            <input id="cfg-groq-key" type="password" value="" autocomplete="off" spellcheck="false" placeholder="${this.settings.groqApiKey ? 'Saved — leave blank to keep or paste new key' : 'gsk_...'}" style="flex:1" />
+            ${this.settings.groqApiKey ? `<button class="btn danger" type="button" id="btn-clear-groq-key">Clear</button>` : ''}
+          </div>
         </label>
         <label class="field">Groq Model
           <input id="cfg-groq-model" value="${escapeHtml(this.settings.groqModel)}" />
         </label>
         <label class="field">Backup 2 — OpenRouter API Key (${escapeHtml(redactKeyStatus(this.settings.openRouterApiKey))})
-          <input id="cfg-or-key" type="password" value="${escapeHtml(this.settings.openRouterApiKey)}" placeholder="sk-or-..." />
+          <div class="row" style="flex-wrap:nowrap">
+            <input id="cfg-or-key" type="password" value="" autocomplete="off" spellcheck="false" placeholder="${this.settings.openRouterApiKey ? 'Saved — leave blank to keep or paste new key' : 'sk-or-...'}" style="flex:1" />
+            ${this.settings.openRouterApiKey ? `<button class="btn danger" type="button" id="btn-clear-or-key">Clear</button>` : ''}
+          </div>
         </label>
         <label class="field">OpenRouter Free Model
           <input id="cfg-or-model" value="${escapeHtml(this.settings.openRouterModel)}" />
@@ -1051,25 +1067,82 @@ export class NovaApp {
       });
     });
 
-    const readInputs = () => {
-      this.settings.nvidiaApiKey = this.val('#cfg-nv-key');
+    this.drawerBodyEl.querySelector('#btn-clear-nv-key')?.addEventListener('click', () => {
+      this.settings.nvidiaApiKey = '';
+      saveSettings(this.settings);
+      this.updateTopPill();
+      this.showTranscript('NVIDIA NIM key cleared.', false, true);
+      this.renderDrawer();
+    });
+    this.drawerBodyEl.querySelector('#btn-clear-groq-key')?.addEventListener('click', () => {
+      this.settings.groqApiKey = '';
+      saveSettings(this.settings);
+      this.updateTopPill();
+      this.showTranscript('Groq key cleared.', false, true);
+      this.renderDrawer();
+    });
+    this.drawerBodyEl.querySelector('#btn-clear-or-key')?.addEventListener('click', () => {
+      this.settings.openRouterApiKey = '';
+      saveSettings(this.settings);
+      this.updateTopPill();
+      this.showTranscript('OpenRouter key cleared.', false, true);
+      this.renderDrawer();
+    });
+
+    const readInputs = (): { ok: boolean; error?: string } => {
+      const keyFields: Array<{
+        selector: string;
+        field: 'nvidiaApiKey' | 'groqApiKey' | 'openRouterApiKey';
+        headerName: string;
+      }> = [
+        { selector: '#cfg-nv-key', field: 'nvidiaApiKey', headerName: 'Authorization' },
+        { selector: '#cfg-groq-key', field: 'groqApiKey', headerName: 'Authorization' },
+        { selector: '#cfg-or-key', field: 'openRouterApiKey', headerName: 'Authorization' },
+      ];
+
+      let maskedIgnored = false;
+      for (const kf of keyFields) {
+        const raw = this.val(kf.selector);
+        const resolved = resolveSecretUpdate(raw, this.settings[kf.field]);
+        if (resolved.ignoredMasked) {
+          maskedIgnored = true;
+          console.error(`[NOVA] Rejected masked placeholder for header key: "${kf.headerName}"`);
+          continue;
+        }
+        if (resolved.value && !isValidHeaderValue(resolved.value)) {
+          console.error(`[NOVA] Header validation failed for header key: "${kf.headerName}"`);
+          return { ok: false, error: INVALID_HEADER_MESSAGE };
+        }
+        this.settings[kf.field] = resolved.value;
+      }
+
       this.settings.nvidiaRouteMode = this.val('#cfg-route-mode') as NovaSettings['nvidiaRouteMode'];
-      this.settings.companionProxyUrl = this.val('#cfg-proxy-url');
-      this.settings.relayWorkerUrl = this.val('#cfg-relay-url');
-      this.settings.nvidiaModels.fast = this.val('#cfg-nv-fast');
-      this.settings.nvidiaModels.coding = this.val('#cfg-nv-coding');
-      this.settings.nvidiaModels.vision = this.val('#cfg-nv-vision');
-      this.settings.groqApiKey = this.val('#cfg-groq-key');
-      this.settings.groqModel = this.val('#cfg-groq-model');
-      this.settings.openRouterApiKey = this.val('#cfg-or-key');
-      this.settings.openRouterModel = this.val('#cfg-or-model');
+      this.settings.companionProxyUrl = this.val('#cfg-proxy-url').trim();
+      this.settings.relayWorkerUrl = this.val('#cfg-relay-url').trim();
+      this.settings.nvidiaModels.fast = this.val('#cfg-nv-fast').trim();
+      this.settings.nvidiaModels.coding = this.val('#cfg-nv-coding').trim();
+      this.settings.nvidiaModels.vision = this.val('#cfg-nv-vision').trim();
+      this.settings.groqModel = this.val('#cfg-groq-model').trim();
+      this.settings.openRouterModel = this.val('#cfg-or-model').trim();
       this.settings.replyLanguage = this.val('#cfg-lang') as NovaSettings['replyLanguage'];
       this.settings.voiceName = this.val('#cfg-voice');
       this.settings.qualityTier = this.val('#cfg-quality') as NovaSettings['qualityTier'];
+
+      if (maskedIgnored) {
+        return {
+          ok: false,
+          error: INVALID_HEADER_MESSAGE,
+        };
+      }
+      return { ok: true };
     };
 
     this.drawerBodyEl.querySelector('#btn-save-settings')?.addEventListener('click', () => {
-      readInputs();
+      const check = readInputs();
+      if (!check.ok) {
+        this.showTranscript(check.error ?? INVALID_HEADER_MESSAGE, true, true);
+        return;
+      }
       saveSettings(this.settings);
       this.speech.setVoiceConfig(this.settings.voiceName, this.settings.speechRate);
       this.hologram.setQualityTier(this.settings.qualityTier);
@@ -1079,7 +1152,14 @@ export class NovaApp {
     });
 
     this.drawerBodyEl.querySelector('#btn-fetch-models')?.addEventListener('click', async () => {
-      readInputs();
+      const check = readInputs();
+      if (!check.ok) {
+        const msg = check.error ?? INVALID_HEADER_MESSAGE;
+        this.modelFetchStatus = msg;
+        this.showTranscript(msg, true, true);
+        this.renderDrawer();
+        return;
+      }
       saveSettings(this.settings);
       this.modelFetchStatus = 'Fetching…';
       this.renderDrawer();
@@ -1088,7 +1168,9 @@ export class NovaApp {
         this.fetchedModels.nvidia = list;
         this.modelFetchStatus = `Loaded ${list.length} models`;
       } catch (err) {
-        this.modelFetchStatus = err instanceof Error ? err.message : 'Fetch failed';
+        const msg = err instanceof Error ? err.message : 'Fetch failed';
+        this.modelFetchStatus = msg;
+        this.showTranscript(msg, true, true);
       }
       this.renderDrawer();
     });

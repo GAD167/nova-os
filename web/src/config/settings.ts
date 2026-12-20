@@ -35,6 +35,58 @@ export const DEFAULT_SETTINGS: NovaSettings = {
   qualityTier: 'auto',
 };
 
+export const PRINTABLE_ASCII_RE = /^[\x20-\x7E]+$/;
+const MASKED_CHAR_RE = /[•●◦∙·∗]/;
+const ONLY_MASK_RE = /^[*\u2022\u25CF\u25E6\u2219\u00B7\u2217\s]+$/;
+
+/**
+ * Returns true if the string looks like masked placeholder dots (e.g. "••••" or "****")
+ * that must never be persisted as a real API key.
+ */
+export function isMaskedPlaceholder(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  return MASKED_CHAR_RE.test(trimmed) || ONLY_MASK_RE.test(trimmed);
+}
+
+/**
+ * Returns true when a value contains only printable ASCII (ISO-8859-1 safe) characters
+ * suitable for HTTP RequestInit headers.
+ */
+export function isValidHeaderValue(value: string): boolean {
+  const trimmed = value.trim();
+  return trimmed.length > 0 && PRINTABLE_ASCII_RE.test(trimmed);
+}
+
+/**
+ * Trims surrounding whitespace and rejects masked placeholders.
+ * Does NOT silently strip internal non-ASCII characters so invalid keys fail validation clearly.
+ */
+export function normalizeSecretInput(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed || isMaskedPlaceholder(trimmed)) return '';
+  return trimmed;
+}
+
+/**
+ * Resolves a Settings password-field update safely:
+ * - Empty input keeps the existing saved secret (unless explicitly cleared elsewhere).
+ * - Masked placeholder dots ("••••") are ignored and never overwrite a real secret.
+ */
+export function resolveSecretUpdate(inputValue: string, existingValue: string): {
+  value: string;
+  ignoredMasked: boolean;
+} {
+  const trimmed = inputValue.trim();
+  if (!trimmed) {
+    return { value: isMaskedPlaceholder(existingValue) ? '' : existingValue.trim(), ignoredMasked: false };
+  }
+  if (isMaskedPlaceholder(trimmed)) {
+    return { value: isMaskedPlaceholder(existingValue) ? '' : existingValue.trim(), ignoredMasked: true };
+  }
+  return { value: trimmed, ignoredMasked: false };
+}
+
 export function loadSettings(): NovaSettings {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
@@ -43,6 +95,9 @@ export function loadSettings(): NovaSettings {
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
+      nvidiaApiKey: normalizeSecretInput(parsed.nvidiaApiKey ?? ''),
+      groqApiKey: normalizeSecretInput(parsed.groqApiKey ?? ''),
+      openRouterApiKey: normalizeSecretInput(parsed.openRouterApiKey ?? ''),
       nvidiaModels: {
         ...DEFAULT_SETTINGS.nvidiaModels,
         ...(parsed.nvidiaModels ?? {}),
@@ -55,7 +110,20 @@ export function loadSettings(): NovaSettings {
 
 export function saveSettings(settings: NovaSettings): void {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(settings));
+    const existing = loadSettings();
+    const persistKey = (candidate: string, previous: string): string => {
+      const trimmed = candidate.trim();
+      if (!trimmed) return '';
+      if (isMaskedPlaceholder(trimmed)) return previous;
+      return trimmed;
+    };
+    const sanitized: NovaSettings = {
+      ...settings,
+      nvidiaApiKey: persistKey(settings.nvidiaApiKey, existing.nvidiaApiKey),
+      groqApiKey: persistKey(settings.groqApiKey, existing.groqApiKey),
+      openRouterApiKey: persistKey(settings.openRouterApiKey, existing.openRouterApiKey),
+    };
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(sanitized));
   } catch {
     // Storage may be full or disabled in strict private browsing.
   }
@@ -66,7 +134,7 @@ export function saveSettings(settings: NovaSettings): void {
  */
 export function redactKeyStatus(key: string): string {
   const trimmed = key.trim();
-  if (!trimmed) return 'Not set';
+  if (!trimmed || isMaskedPlaceholder(trimmed)) return 'Not set';
   if (trimmed.length <= 8) return 'Set (****)';
   return `Set (…${trimmed.slice(-4)})`;
 }

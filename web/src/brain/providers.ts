@@ -1,3 +1,4 @@
+import { isValidHeaderValue } from '../config/settings';
 import type {
   ActiveBrainBadge,
   ChatMessage,
@@ -16,6 +17,61 @@ import {
 export const NVIDIA_DIRECT_URL = 'https://integrate.api.nvidia.com/v1';
 export const GROQ_BASE_URL = 'https://api.groq.com/openai/v1';
 export const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
+
+export const INVALID_HEADER_MESSAGE =
+  'API key or token contains invalid characters. Please re-paste it in Settings.';
+
+/**
+ * Validates and trims all HTTP header values before passing them to fetch().
+ * Logs ONLY the failing header key (never the secret value) and throws a clear error
+ * if any value contains non-printable / non-ISO-8859-1 characters.
+ */
+export function buildSafeHeaders(
+  rawHeaders: Record<string, string | undefined>,
+  provider?: ProviderId,
+): Record<string, string> {
+  const safe: Record<string, string> = {};
+
+  for (const [headerName, rawValue] of Object.entries(rawHeaders)) {
+    if (rawValue === undefined) continue;
+    const trimmed = rawValue.trim();
+    if (!trimmed) continue;
+
+    if (!isValidHeaderValue(trimmed)) {
+      console.error(`[NOVA] Header validation failed for header key: "${headerName}"`);
+      if (provider) {
+        throw new ProviderError(provider, INVALID_HEADER_MESSAGE, { retryable: false });
+      }
+      throw new Error(INVALID_HEADER_MESSAGE);
+    }
+
+    safe[headerName] = trimmed;
+  }
+
+  return safe;
+}
+
+/**
+ * Validates a raw API key or pairing token destined for a specific HTTP header.
+ * Returns the trimmed value on success, or throws INVALID_HEADER_MESSAGE while logging
+ * only the header key name.
+ */
+export function sanitizeAuthToken(
+  rawToken: string,
+  headerName: string,
+  provider?: ProviderId,
+): string {
+  const trimmed = rawToken.trim();
+  if (!trimmed) return '';
+  if (!isValidHeaderValue(trimmed)) {
+    console.error(`[NOVA] Header validation failed for header key: "${headerName}"`);
+    if (provider) {
+      throw new ProviderError(provider, INVALID_HEADER_MESSAGE, { retryable: false });
+    }
+    throw new Error(INVALID_HEADER_MESSAGE);
+  }
+  return trimmed;
+}
 
 function trimTrailingSlash(url: string): string {
   return url.trim().replace(/\/+$/, '');
@@ -50,17 +106,22 @@ export async function fetchAvailableModels(
   settings: NovaSettings,
 ): Promise<ModelInfo[]> {
   const baseUrl = getProviderBaseUrl(provider, settings);
-  const apiKey = getProviderApiKey(provider, settings);
+  const rawKey = getProviderApiKey(provider, settings);
 
-  if (!apiKey && provider !== 'nvidia') {
+  if (!rawKey && provider !== 'nvidia') {
     throw new Error(`Enter your ${provider.toUpperCase()} API key first.`);
   }
-  if (!apiKey && settings.nvidiaRouteMode === 'direct') {
+  if (!rawKey && settings.nvidiaRouteMode === 'direct') {
     throw new Error('Enter your NVIDIA NIM API key (nvapi-...) first.');
   }
 
-  const headers: Record<string, string> = {};
-  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  const apiKey = sanitizeAuthToken(rawKey, 'Authorization', provider);
+  const headers = buildSafeHeaders(
+    {
+      Authorization: apiKey ? `Bearer ${apiKey}` : undefined,
+    },
+    provider,
+  );
 
   let res: Response;
   try {
@@ -111,21 +172,30 @@ export interface StreamChatOptions {
 async function openChatStream(
   provider: ProviderId,
   baseUrl: string,
-  apiKey: string,
+  rawApiKey: string,
   model: string,
   messages: ChatMessage[],
   temperature: number,
   maxTokens: number,
   signal: AbortSignal,
 ): Promise<Response> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-  };
-  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-  if (provider === 'openrouter') {
-    headers['HTTP-Referer'] = typeof window !== 'undefined' ? window.location.origin : 'https://nova-os.local';
-    headers['X-Title'] = 'NOVA OS';
-  }
+  // Sanitize & validate headers BEFORE try/catch so invalid header errors surface cleanly
+  // instead of being rewritten as generic network/CORS errors.
+  const apiKey = sanitizeAuthToken(rawApiKey, 'Authorization', provider);
+  const headers = buildSafeHeaders(
+    {
+      'Content-Type': 'application/json',
+      Authorization: apiKey ? `Bearer ${apiKey}` : undefined,
+      'HTTP-Referer':
+        provider === 'openrouter'
+          ? typeof window !== 'undefined'
+            ? window.location.origin
+            : 'https://nova-os.local'
+          : undefined,
+      'X-Title': provider === 'openrouter' ? 'NOVA OS' : undefined,
+    },
+    provider,
+  );
 
   let res: Response;
   try {
