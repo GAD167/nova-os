@@ -75,6 +75,20 @@ import {
   renderMediaStudioPanel,
 } from '../media/mediaStudio';
 import {
+  MemoryStore,
+  matchMemoryCommand,
+} from '../memory/memoryStore';
+import {
+  createMemoryPanelState,
+  renderMemoryPanel,
+} from '../memory/memoryPanel';
+import {
+  buildSyncPayload,
+  decryptSyncBundle,
+  encryptSyncBundle,
+  type NovaSyncEnvelope,
+} from '../sync/encryptedSync';
+import {
   captureDisplayFrame,
   openCircleLassoOverlay,
 } from '../vision/circleLasso';
@@ -86,7 +100,7 @@ import {
 import { matchVisionVoiceTrigger } from '../vision/visionTriggers';
 import { ICONS } from './icons';
 
-type DrawerTab = 'chat' | 'code' | 'media' | 'workbench' | 'skills' | 'translator' | 'vision' | 'debug' | 'settings';
+type DrawerTab = 'chat' | 'code' | 'media' | 'workbench' | 'memory' | 'skills' | 'translator' | 'vision' | 'debug' | 'settings';
 
 interface LatencyTrace {
   id: number;
@@ -152,6 +166,10 @@ export class NovaApp {
   private readonly skillState = createSkillPanelState();
   private readonly codeState = createCodeStudioState();
   private readonly mediaState = createMediaStudioState();
+  private readonly memoryStore = new MemoryStore();
+  private readonly memoryState = createMemoryPanelState();
+  private syncStatus = '';
+  private syncIncludeKeys = false;
   private visionFacingMode: 'environment' | 'user' = 'environment';
   private visionMeta = '';
   private visionSlotFetchStatus = '';
@@ -543,6 +561,7 @@ export class NovaApp {
           <button class="tab-btn" data-tab="code">Code</button>
           <button class="tab-btn" data-tab="media">Media</button>
           <button class="tab-btn" data-tab="workbench">3D Lab</button>
+          <button class="tab-btn" data-tab="memory">Memory</button>
           <button class="tab-btn" data-tab="skills">Skills</button>
           <button class="tab-btn" data-tab="translator">Translator</button>
           <button class="tab-btn" data-tab="vision">Vision</button>
@@ -930,6 +949,73 @@ export class NovaApp {
 
     const translatorMode = this.translator.active;
 
+    // -1. Natural Long-Term Memory commands ("Remember that...", "What do you remember...?", "Forget...", "Clear memory")
+    if (!translatorMode && !imageDataUrl) {
+      const memCmd = matchMemoryCommand(prompt);
+      if (memCmd) {
+        if (memCmd.type === 'remember') {
+          const res = await this.memoryStore.add(memCmd.text);
+          if (!res.ok) {
+            this.showTranscript(res.error ?? 'Blocked by Local Privacy Guard.', true, true);
+            this.chatLog.push({ role: 'error', text: res.error ?? 'Blocked by Local Privacy Guard.' });
+            this.speech.speakQueue(res.error ?? 'Blocked by privacy guard.', 'en-IN', 'serious');
+          } else {
+            this.memoryState.items = await this.memoryStore.list();
+            void this.memoryStore.syncToCompanion();
+            const reply = `Got it, remembered: ${memCmd.text}.`;
+            this.chatLog.push({ role: 'user', text: prompt }, { role: 'assistant', text: reply });
+            this.showTranscript(reply, false, true);
+            this.fsm.transition('SPEAKING', 'memory_saved');
+            this.speech.speakQueue(reply, 'en-IN', 'calm');
+          }
+          if (this.drawerOpen && (this.activeDrawerTab === 'chat' || this.activeDrawerTab === 'memory')) this.renderDrawer();
+          return;
+        }
+        if (memCmd.type === 'recall') {
+          const matches = await this.memoryStore.search(memCmd.query);
+          const reply =
+            matches.length === 0
+              ? memCmd.query
+                ? `I do not have any saved memory about ${memCmd.query}.`
+                : 'No memories saved yet.'
+              : matches.slice(0, 5).map((m) => m.text).join('; ') + '.';
+          this.chatLog.push({ role: 'user', text: prompt }, { role: 'assistant', text: reply });
+          this.showTranscript(reply, false, true);
+          this.fsm.transition('SPEAKING', 'memory_recall');
+          this.speech.speakQueue(reply, 'en-IN', 'calm');
+          if (this.drawerOpen && this.activeDrawerTab === 'chat') this.renderDrawer();
+          return;
+        }
+        if (memCmd.type === 'forget') {
+          const removed = await this.memoryStore.forgetMatching(memCmd.query);
+          this.memoryState.items = await this.memoryStore.list();
+          void this.memoryStore.syncToCompanion();
+          const reply = removed > 0 ? `Forgot ${removed} matching memory item(s).` : `No memory matched "${memCmd.query}".`;
+          this.chatLog.push({ role: 'user', text: prompt }, { role: 'assistant', text: reply });
+          this.showTranscript(reply, false, true);
+          this.fsm.transition('SPEAKING', 'memory_forget');
+          this.speech.speakQueue(reply, 'en-IN', 'calm');
+          if (this.drawerOpen && (this.activeDrawerTab === 'chat' || this.activeDrawerTab === 'memory')) this.renderDrawer();
+          return;
+        }
+        if (memCmd.type === 'clear') {
+          this.requestConfirmDemo({
+            action: 'clear_all_memories',
+            params: {},
+            risk: 'HIGH',
+            summary: 'Clear ALL saved Long-Term Memories? This removes preferences, project facts, and notes.',
+            onConfirm: async () => {
+              await this.memoryStore.clear();
+              this.memoryState.items = [];
+              void this.memoryStore.syncToCompanion();
+              this.showTranscript('All memories cleared.', false, true);
+            },
+          });
+          return;
+        }
+      }
+    }
+
     // 0. Sprint 2 voice triggers: Circle-to-Explain, Camera Vision, Git Diff, Story Mode
     if (!translatorMode && !imageDataUrl) {
       const visionIntent = matchVisionVoiceTrigger(prompt);
@@ -1243,6 +1329,30 @@ export class NovaApp {
           this.wbExportStatus = msg;
         },
       );
+    } else if (this.activeDrawerTab === 'memory') {
+      void this.memoryStore.list().then((items) => {
+        this.memoryState.items = items;
+        if (this.drawerOpen && this.activeDrawerTab === 'memory') {
+          renderMemoryPanel(
+            this.drawerBodyEl,
+            this.memoryStore,
+            this.memoryState,
+            (runClear) => {
+              this.requestConfirmDemo({
+                action: 'clear_all_memories',
+                params: {},
+                risk: 'HIGH',
+                summary: 'Clear ALL saved Long-Term Memories?',
+                onConfirm: runClear,
+              });
+            },
+            (msg, isError) => this.showTranscript(msg, Boolean(isError), true),
+            () => {
+              if (this.drawerOpen && this.activeDrawerTab === 'memory') this.renderDrawer();
+            },
+          );
+        }
+      });
     } else if (this.activeDrawerTab === 'skills') {
       renderSkillsPanel(
         this.drawerBodyEl,
@@ -1720,6 +1830,26 @@ export class NovaApp {
       </div>
 
       <div class="card">
+        <div class="card-title">AES-GCM Encrypted Sync (.nova-sync)</div>
+        <div class="muted-note">PBKDF2-SHA256 + AES-GCM 256-bit backup of Settings, Memory, Contacts &amp; App Allowlist.</div>
+        <label class="field">Encryption Passphrase (min 6 chars)
+          <input id="sync-passphrase" type="password" value="" autocomplete="off" placeholder="Enter sync passphrase…" />
+        </label>
+        <label class="toggle-line">
+          <span>Include API Keys (unchecked by default)</span>
+          <input id="sync-include-keys" type="checkbox" ${this.syncIncludeKeys ? 'checked' : ''} />
+        </label>
+        <div class="row">
+          <button class="btn primary" id="btn-sync-export">Export .nova-sync</button>
+          <label class="btn" style="cursor:pointer">Import .nova-sync
+            <input id="sync-import-file" type="file" accept=".nova-sync,.json" style="display:none" />
+          </label>
+          <button class="btn" id="btn-sync-stage">Stage 60s Wi-Fi PIN</button>
+        </div>
+        ${this.syncStatus ? `<div class="muted-note" id="sync-status">${escapeHtml(this.syncStatus)}</div>` : ''}
+      </div>
+
+      <div class="card">
         <div class="row-between">
           <span class="card-title">Primary Brain — FreeAI</span>
           <span class="muted-note">${escapeHtml(redactKeyStatus(this.settings.freeAiApiKey))}</span>
@@ -1952,6 +2082,87 @@ export class NovaApp {
         false,
         true,
       );
+      this.renderDrawer();
+    });
+
+    this.drawerBodyEl.querySelector<HTMLInputElement>('#sync-include-keys')?.addEventListener('change', (e) => {
+      this.syncIncludeKeys = (e.target as HTMLInputElement).checked;
+    });
+
+    this.drawerBodyEl.querySelector('#btn-sync-export')?.addEventListener('click', async () => {
+      const pass = this.val('#sync-passphrase');
+      try {
+        const memories = await this.memoryStore.list();
+        const payload = buildSyncPayload({
+          settings: this.settings,
+          memories,
+          includeApiKeys: this.syncIncludeKeys,
+        });
+        const envelope = await encryptSyncBundle(payload, pass);
+        const blob = new Blob([JSON.stringify(envelope, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'nova-profile.nova-sync';
+        a.click();
+        window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+        this.syncStatus = `Exported nova-profile.nova-sync (${memories.length} memories, keys ${this.syncIncludeKeys ? 'included' : 'excluded'}).`;
+        this.showTranscript(this.syncStatus, false, true);
+      } catch (err) {
+        this.syncStatus = err instanceof Error ? err.message : 'Export failed';
+        this.showTranscript(this.syncStatus, true, true);
+      }
+      this.renderDrawer();
+    });
+
+    this.drawerBodyEl.querySelector<HTMLInputElement>('#sync-import-file')?.addEventListener('change', async (e) => {
+      const file = (e.target as HTMLInputElement).files?.[0];
+      const pass = this.val('#sync-passphrase');
+      if (!file) return;
+      try {
+        const raw = JSON.parse(await file.text()) as NovaSyncEnvelope;
+        const decoded = await decryptSyncBundle(raw, pass);
+        this.settings = {
+          ...this.settings,
+          ...decoded.settings,
+          nvidiaModels: { ...this.settings.nvidiaModels, ...(decoded.settings.nvidiaModels ?? {}) },
+          freeAiModels: { ...this.settings.freeAiModels, ...(decoded.settings.freeAiModels ?? {}) },
+        };
+        saveSettings(this.settings);
+        await this.memoryStore.replaceAll(decoded.memories ?? []);
+        this.memoryState.items = await this.memoryStore.list();
+        this.syncStatus = `Imported ${this.memoryState.items.length} memories & settings (${decoded.includesApiKeys ? 'with API keys' : 'no API keys'}).`;
+        this.updateTopPill();
+        this.showTranscript(this.syncStatus, false, true);
+      } catch (err) {
+        this.syncStatus = err instanceof Error ? err.message : 'Import failed';
+        this.showTranscript(this.syncStatus, true, true);
+      }
+      this.renderDrawer();
+    });
+
+    this.drawerBodyEl.querySelector('#btn-sync-stage')?.addEventListener('click', async () => {
+      const pass = this.val('#sync-passphrase');
+      try {
+        const memories = await this.memoryStore.list();
+        const payload = buildSyncPayload({
+          settings: this.settings,
+          memories,
+          includeApiKeys: this.syncIncludeKeys,
+        });
+        const envelope = await encryptSyncBundle(payload, pass);
+        const res = await fetch('http://127.0.0.1:8765/sync/stage', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ envelope, ttl_seconds: 60 }),
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const json = (await res.json()) as { pin: string; pull_path: string; expires_in_sec: number };
+        this.syncStatus = `60s Sync PIN: ${json.pin} · Pull: ${json.pull_path}`;
+        this.showTranscript(`Staged 60s encrypted sync — PIN: ${json.pin}`, false, true);
+      } catch (err) {
+        this.syncStatus = `companion-win offline or error (${err instanceof Error ? err.message : 'failed'}).`;
+      }
       this.renderDrawer();
     });
 

@@ -22,6 +22,8 @@ companion-win/plugins/*/venv/
 companion-win/plugins/*/.staging/
 companion-win/cache/
 companion-win/exports/
+companion-win/memory.json
+companion-win/nova-companion.log
 
 # Android
 companion-android/.gradle/

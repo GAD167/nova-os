@@ -18,6 +18,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Set
+import time
 
 from fastapi import FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -342,6 +343,72 @@ async def plugins_registry(x_nova_token: str | None = Header(default=None)) -> d
     return load_registry()
 
 
+# --- Sprint 5: Long-Term Memory JSON Sync & 60s One-Time Encrypted Sync ---
+MEMORY_FILE = BASE_DIR / "memory.json"
+_SYNC_SLOTS: dict[str, dict] = {}
+
+
+class MemorySyncBody(BaseModel):
+    items: list[dict]
+
+
+class SyncStageBody(BaseModel):
+    envelope: dict
+    ttl_seconds: int = 60
+
+
+@app.get("/memory")
+async def get_memory(x_nova_token: str | None = Header(default=None)) -> dict:
+    _verify_token(x_nova_token)
+    if not MEMORY_FILE.exists():
+        return {"items": []}
+    try:
+        return json.loads(MEMORY_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {"items": []}
+
+
+@app.post("/memory")
+async def save_memory(body: MemorySyncBody, x_nova_token: str | None = Header(default=None)) -> dict:
+    _verify_token(x_nova_token)
+    MEMORY_FILE.write_text(json.dumps({"items": body.items}, indent=2), encoding="utf-8")
+    return {"ok": True, "count": len(body.items)}
+
+
+@app.post("/sync/stage")
+async def sync_stage(body: SyncStageBody, x_nova_token: str | None = Header(default=None)) -> dict:
+    """Stages an AES-GCM encrypted .nova-sync envelope in RAM for 60s, protected by a 6-digit PIN."""
+    _verify_token(x_nova_token)
+    now = time.time()
+    for k in [k for k, v in _SYNC_SLOTS.items() if v["expires_at"] < now]:
+        _SYNC_SLOTS.pop(k, None)
+
+    token = secrets.token_urlsafe(12)
+    pin = f"{secrets.randbelow(900000) + 100000}"
+    ttl = max(15, min(120, int(body.ttl_seconds)))
+    _SYNC_SLOTS[token] = {"pin": pin, "envelope": body.envelope, "expires_at": now + ttl}
+    return {
+        "ok": True,
+        "token": token,
+        "pin": pin,
+        "expires_in_sec": ttl,
+        "pull_path": f"/sync/pull?token={token}&pin={pin}",
+    }
+
+
+@app.get("/sync/pull")
+async def sync_pull(token: str, pin: str) -> dict:
+    """One-time pull: wipes the staged encrypted envelope immediately upon successful read."""
+    slot = _SYNC_SLOTS.get(token)
+    if not slot or slot["expires_at"] < time.time():
+        _SYNC_SLOTS.pop(token, None)
+        raise HTTPException(status_code=404, detail="Sync link expired or already used.")
+    if not secrets.compare_digest(pin.strip(), slot["pin"]):
+        raise HTTPException(status_code=401, detail="Invalid sync PIN.")
+    _SYNC_SLOTS.pop(token, None)
+    return {"ok": True, "envelope": slot["envelope"]}
+
+
 # Mount built production PWA bundle (`web/dist`) directly so laptop users never need `npm run dev`.
 if WEB_DIST_DIR.exists():
     assets_dir = WEB_DIST_DIR / "assets"
@@ -353,7 +420,7 @@ if WEB_DIST_DIR.exists():
 
     @app.get("/{full_path:path}")
     async def serve_spa(full_path: str):
-        if full_path.startswith(("proxy/", "tts/", "plugins/", "vision/", "git/", "media/", "ws", "health")):
+        if full_path.startswith(("proxy/", "tts/", "plugins/", "vision/", "git/", "media/", "memory", "sync/", "ws", "health")):
             raise HTTPException(status_code=404, detail="API route not found")
         candidate = (WEB_DIST_DIR / full_path).resolve()
         if full_path and str(candidate).startswith(str(WEB_DIST_DIR.resolve())) and candidate.is_file():
