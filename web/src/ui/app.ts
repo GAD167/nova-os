@@ -1856,7 +1856,7 @@ export class NovaApp {
         </div>
         <label class="field">FreeAI API Key (stored locally only)
           <div class="row" style="flex-wrap:nowrap">
-            <input id="cfg-freeai-key" type="password" value="" autocomplete="off" spellcheck="false" placeholder="${this.settings.freeAiApiKey ? 'Saved — leave blank to keep or paste new key' : 'Enter FreeAI API key…'}" style="flex:1" />
+            <input id="cfg-freeai-key" type="password" value="" autocomplete="new-password" autocapitalize="none" autocorrect="off" spellcheck="false" data-lpignore="true" placeholder="${this.settings.freeAiApiKey ? 'Saved — leave blank to keep or paste new key' : 'Enter FreeAI API key…'}" style="flex:1" />
             ${this.settings.freeAiApiKey ? `<button class="btn danger" type="button" id="btn-clear-freeai-key">Clear</button>` : ''}
           </div>
         </label>
@@ -1908,7 +1908,7 @@ export class NovaApp {
         <div class="card-title">Fast Voice (Groq) & OpenRouter Fallbacks</div>
         <label class="field">Groq API Key — top default for Fast Voice when set (${escapeHtml(redactKeyStatus(this.settings.groqApiKey))})
           <div class="row" style="flex-wrap:nowrap">
-            <input id="cfg-groq-key" type="password" value="" autocomplete="off" spellcheck="false" placeholder="${this.settings.groqApiKey ? 'Saved — leave blank to keep or paste new key' : 'gsk_...'}" style="flex:1" />
+            <input id="cfg-groq-key" type="password" value="" autocomplete="new-password" autocapitalize="none" autocorrect="off" spellcheck="false" data-lpignore="true" placeholder="${this.settings.groqApiKey ? 'Saved — leave blank to keep or paste new key' : 'gsk_...'}" style="flex:1" />
             ${this.settings.groqApiKey ? `<button class="btn danger" type="button" id="btn-clear-groq-key">Clear</button>` : ''}
           </div>
         </label>
@@ -1924,7 +1924,7 @@ export class NovaApp {
         </label>
         <label class="field">Backup 2 — OpenRouter API Key (${escapeHtml(redactKeyStatus(this.settings.openRouterApiKey))})
           <div class="row" style="flex-wrap:nowrap">
-            <input id="cfg-or-key" type="password" value="" autocomplete="off" spellcheck="false" placeholder="${this.settings.openRouterApiKey ? 'Saved — leave blank to keep or paste new key' : 'sk-or-...'}" style="flex:1" />
+            <input id="cfg-or-key" type="password" value="" autocomplete="new-password" autocapitalize="none" autocorrect="off" spellcheck="false" data-lpignore="true" placeholder="${this.settings.openRouterApiKey ? 'Saved — leave blank to keep or paste new key' : 'sk-or-...'}" style="flex:1" />
             ${this.settings.openRouterApiKey ? `<button class="btn danger" type="button" id="btn-clear-or-key">Clear</button>` : ''}
           </div>
         </label>
@@ -1968,7 +1968,7 @@ export class NovaApp {
         </summary>
         <label class="field" style="margin-top:8px">NVIDIA NIM API Key (stored locally only)
           <div class="row" style="flex-wrap:nowrap">
-            <input id="cfg-nv-key" type="password" value="" autocomplete="off" spellcheck="false" placeholder="${this.settings.nvidiaApiKey ? 'Saved — leave blank to keep or paste new key' : 'nvapi-...'}" style="flex:1" />
+            <input id="cfg-nv-key" type="password" value="" autocomplete="new-password" autocapitalize="none" autocorrect="off" spellcheck="false" data-lpignore="true" placeholder="${this.settings.nvidiaApiKey ? 'Saved — leave blank to keep or paste new key' : 'nvapi-...'}" style="flex:1" />
             ${this.settings.nvidiaApiKey ? `<button class="btn danger" type="button" id="btn-clear-nv-key">Clear</button>` : ''}
           </div>
         </label>

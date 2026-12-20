@@ -1,5 +1,5 @@
 import { resolveAutoBackend } from '../config/platform';
-import { isValidHeaderValue } from '../config/settings';
+import { isValidHeaderValue, redactKeyStatus, stripBearerAndQuotes } from '../config/settings';
 import type {
   ActiveBrainBadge,
   ChatMessage,
@@ -64,16 +64,29 @@ export function sanitizeAuthToken(
   headerName: string,
   provider?: ProviderId,
 ): string {
-  const trimmed = rawToken.trim();
-  if (!trimmed) return '';
-  if (!isValidHeaderValue(trimmed)) {
+  const cleaned = stripBearerAndQuotes(rawToken);
+  if (!cleaned) return '';
+  if (!isValidHeaderValue(cleaned)) {
     console.error(`[NOVA] Header validation failed for header key: "${headerName}"`);
     if (provider) {
       throw new ProviderError(provider, INVALID_HEADER_MESSAGE, { retryable: false });
     }
     throw new Error(INVALID_HEADER_MESSAGE);
   }
-  return trimmed;
+  return cleaned;
+}
+
+function formatAuthDiag(apiKey: string): string {
+  if (!apiKey) return 'auth=MISSING (save key in Settings)';
+  return `auth=sent (${redactKeyStatus(apiKey)}, ${apiKey.length} chars)`;
+}
+
+function normalizeProxyProviderBase(rawUrl: string, providerSegment: string): string {
+  const base = trimTrailingSlash(rawUrl);
+  if (/\.workers\.dev$/i.test(base)) {
+    return `${base}/${providerSegment}/v1`;
+  }
+  return base.endsWith('/v1') ? base : `${base}/v1`;
 }
 
 function trimTrailingSlash(url: string): string {
@@ -86,8 +99,7 @@ export function resolveFreeAiBaseUrl(settings: NovaSettings): string {
     return auto.freeAiBaseUrl;
   }
   if (settings.freeAiRouteMode === 'proxy' && settings.freeAiProxyUrl.trim()) {
-    const base = trimTrailingSlash(settings.freeAiProxyUrl);
-    return base.endsWith('/v1') ? base : `${base}/v1`;
+    return normalizeProxyProviderBase(settings.freeAiProxyUrl, 'freeai');
   }
   if (settings.freeAiRouteMode === 'proxy') {
     return auto.freeAiBaseUrl;
@@ -203,8 +215,8 @@ export async function fetchAvailableModels(
   const baseUrl = getProviderBaseUrl(provider, settings);
   const rawKey = getProviderApiKey(provider, settings);
 
-  if (!rawKey && (provider === 'groq' || provider === 'openrouter')) {
-    throw new Error(`Enter your ${provider.toUpperCase()} API key first.`);
+  if (!rawKey && (provider === 'freeai' || provider === 'groq' || provider === 'openrouter')) {
+    throw new Error(`Enter and save your ${provider.toUpperCase()} API key first.`);
   }
   if (!rawKey && provider === 'nvidia' && settings.nvidiaRouteMode === 'direct') {
     throw new Error('Enter your NVIDIA NIM API key (nvapi-...) first.');
@@ -233,7 +245,8 @@ export async function fetchAvailableModels(
 
   if (!res.ok) {
     const text = await res.text().catch(() => '');
-    throw new Error(`${provider.toUpperCase()} HTTP ${res.status}: ${text.slice(0, 180) || res.statusText}`);
+    const diag = res.status === 401 ? ` [${formatAuthDiag(apiKey)} · ${baseUrl}]` : '';
+    throw new Error(`${provider.toUpperCase()} HTTP ${res.status}${diag}: ${text.slice(0, 180) || res.statusText}`);
   }
 
   const json = (await res.json()) as { data?: Array<{ id: string; name?: string }> };
@@ -329,7 +342,8 @@ async function openChatStream(
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
     const snippet = errText.slice(0, 180) || res.statusText;
-    throw new ProviderError(provider, `HTTP ${res.status}: ${snippet}`, {
+    const diag = res.status === 401 ? ` [${formatAuthDiag(apiKey)}]` : '';
+    throw new ProviderError(provider, `HTTP ${res.status}${diag}: ${snippet}`, {
       status: res.status,
       retryable: isRetryableHttpStatus(res.status),
     });

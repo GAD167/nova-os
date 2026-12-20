@@ -96,13 +96,32 @@ export function isValidHeaderValue(value: string): boolean {
 }
 
 /**
- * Trims surrounding whitespace and rejects masked placeholders.
+ * Strips an accidentally pasted leading "Bearer " prefix and matching wrapping quotes
+ * ("token" or 'token') plus outer whitespace, while keeping internal characters intact
+ * so invalid non-ASCII characters still trigger a clear validation error.
+ */
+export function stripBearerAndQuotes(value: string): string {
+  let cleaned = value.trim();
+  if (
+    cleaned.length >= 2 &&
+    ((cleaned.startsWith('"') && cleaned.endsWith('"')) ||
+      (cleaned.startsWith("'") && cleaned.endsWith("'")))
+  ) {
+    cleaned = cleaned.slice(1, -1).trim();
+  }
+  cleaned = cleaned.replace(/^bearer\s+/i, '').trim();
+  return cleaned;
+}
+
+/**
+ * Trims surrounding whitespace, strips accidental "Bearer " / wrapping quotes,
+ * and rejects masked placeholders.
  * Does NOT silently strip internal non-ASCII characters so invalid keys fail validation clearly.
  */
 export function normalizeSecretInput(value: string): string {
-  const trimmed = value.trim();
-  if (!trimmed || isMaskedPlaceholder(trimmed)) return '';
-  return trimmed;
+  const cleaned = stripBearerAndQuotes(value);
+  if (!cleaned || isMaskedPlaceholder(cleaned)) return '';
+  return cleaned;
 }
 
 /**
@@ -114,14 +133,15 @@ export function resolveSecretUpdate(inputValue: string, existingValue: string): 
   value: string;
   ignoredMasked: boolean;
 } {
-  const trimmed = inputValue.trim();
-  if (!trimmed) {
-    return { value: isMaskedPlaceholder(existingValue) ? '' : existingValue.trim(), ignoredMasked: false };
+  const cleaned = stripBearerAndQuotes(inputValue);
+  const safeExisting = isMaskedPlaceholder(existingValue) ? '' : stripBearerAndQuotes(existingValue);
+  if (!cleaned) {
+    return { value: safeExisting, ignoredMasked: false };
   }
-  if (isMaskedPlaceholder(trimmed)) {
-    return { value: isMaskedPlaceholder(existingValue) ? '' : existingValue.trim(), ignoredMasked: true };
+  if (isMaskedPlaceholder(cleaned)) {
+    return { value: safeExisting, ignoredMasked: true };
   }
-  return { value: trimmed, ignoredMasked: false };
+  return { value: cleaned, ignoredMasked: false };
 }
 
 export function loadSettings(): NovaSettings {
@@ -184,10 +204,10 @@ export function saveSettings(settings: NovaSettings): void {
   try {
     const existing = loadSettings();
     const persistKey = (candidate: string, previous: string): string => {
-      const trimmed = candidate.trim();
-      if (!trimmed) return '';
-      if (isMaskedPlaceholder(trimmed)) return previous;
-      return trimmed;
+      const cleaned = stripBearerAndQuotes(candidate);
+      if (!cleaned) return '';
+      if (isMaskedPlaceholder(cleaned)) return previous;
+      return cleaned;
     };
     const sanitized: NovaSettings = {
       ...settings,

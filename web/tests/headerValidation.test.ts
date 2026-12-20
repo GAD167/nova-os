@@ -2,12 +2,16 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   INVALID_HEADER_MESSAGE,
   buildSafeHeaders,
+  fetchAvailableModels,
+  resolveFreeAiBaseUrl,
   sanitizeAuthToken,
 } from '../src/brain/providers';
 import {
+  DEFAULT_SETTINGS,
   isMaskedPlaceholder,
   isValidHeaderValue,
   resolveSecretUpdate,
+  stripBearerAndQuotes,
 } from '../src/config/settings';
 
 describe('header & secret sanitization', () => {
@@ -70,5 +74,37 @@ describe('header & secret sanitization', () => {
       value: '',
       ignoredMasked: true,
     });
+  });
+
+  it('strips accidental Bearer prefix and wrapping quotes when pasting tokens', () => {
+    expect(stripBearerAndQuotes('  Bearer fai_demo_1234  ')).toBe('fai_demo_1234');
+    expect(stripBearerAndQuotes('"bearer fai_demo_1234"')).toBe('fai_demo_1234');
+    expect(stripBearerAndQuotes("'fai_demo_1234'")).toBe('fai_demo_1234');
+    expect(sanitizeAuthToken('Bearer fai_demo_1234', 'Authorization', 'freeai')).toBe(
+      'fai_demo_1234',
+    );
+    expect(resolveSecretUpdate('Bearer fai_new_5678', 'fai_old_1234')).toEqual({
+      value: 'fai_new_5678',
+      ignoredMasked: false,
+    });
+  });
+
+  it('fails cleanly before network call when FreeAI key is missing and normalizes bare workers.dev URLs', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    const settings = {
+      ...structuredClone(DEFAULT_SETTINGS),
+      freeAiApiKey: '',
+      freeAiRouteMode: 'proxy' as const,
+      freeAiProxyUrl: 'https://nova-os-relay.example.workers.dev',
+    };
+
+    expect(resolveFreeAiBaseUrl(settings)).toBe(
+      'https://nova-os-relay.example.workers.dev/freeai/v1',
+    );
+    await expect(fetchAvailableModels('freeai', settings)).rejects.toThrow(
+      /Enter and save your FREEAI API key first/i,
+    );
+    expect(fetchSpy).not.toHaveBeenCalled();
+    fetchSpy.mockRestore();
   });
 });
