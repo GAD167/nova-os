@@ -70,6 +70,10 @@ import {
   renderCodeStudioPanel,
 } from '../coder/codeStudio';
 import {
+  createMediaStudioState,
+  renderMediaStudioPanel,
+} from '../media/mediaStudio';
+import {
   captureDisplayFrame,
   openCircleLassoOverlay,
 } from '../vision/circleLasso';
@@ -81,7 +85,7 @@ import {
 import { matchVisionVoiceTrigger } from '../vision/visionTriggers';
 import { ICONS } from './icons';
 
-type DrawerTab = 'chat' | 'code' | 'workbench' | 'skills' | 'translator' | 'vision' | 'debug' | 'settings';
+type DrawerTab = 'chat' | 'code' | 'media' | 'workbench' | 'skills' | 'translator' | 'vision' | 'debug' | 'settings';
 
 interface LatencyTrace {
   id: number;
@@ -146,6 +150,7 @@ export class NovaApp {
   private activeTrace: LatencyTrace | null = null;
   private readonly skillState = createSkillPanelState();
   private readonly codeState = createCodeStudioState();
+  private readonly mediaState = createMediaStudioState();
   private visionFacingMode: 'environment' | 'user' = 'environment';
   private visionMeta = '';
   private visionSlotFetchStatus = '';
@@ -522,6 +527,7 @@ export class NovaApp {
         <div class="drawer-tabs" role="tablist">
           <button class="tab-btn" data-tab="chat">Chat</button>
           <button class="tab-btn" data-tab="code">Code</button>
+          <button class="tab-btn" data-tab="media">Media</button>
           <button class="tab-btn" data-tab="workbench">3D Lab</button>
           <button class="tab-btn" data-tab="skills">Skills</button>
           <button class="tab-btn" data-tab="translator">Translator</button>
@@ -1165,6 +1171,34 @@ export class NovaApp {
         },
         () => {
           if (this.drawerOpen && this.activeDrawerTab === 'code') this.renderDrawer();
+        },
+      );
+    } else if (this.activeDrawerTab === 'media') {
+      this.hologram.setForm('creative');
+      this.renderFormChip();
+      renderMediaStudioPanel(
+        this.drawerBodyEl,
+        this.mediaState,
+        {
+          companionUrl: 'http://127.0.0.1:8765',
+          groqApiKey: this.settings.groqApiKey,
+          onRequestConfirm: (summary, onConfirm) => {
+            this.requestConfirmDemo({
+              action: 'media_ffmpeg_render',
+              params: {
+                output: this.mediaState.outputName,
+                draft_480p: this.mediaState.draft480p,
+                transition: this.mediaState.transition,
+              },
+              risk: 'MEDIUM',
+              summary,
+              onConfirm,
+            });
+          },
+          onNotify: (msg, isError) => this.showTranscript(msg, Boolean(isError), true),
+        },
+        () => {
+          if (this.drawerOpen && this.activeDrawerTab === 'media') this.renderDrawer();
         },
       );
     } else if (this.activeDrawerTab === 'workbench') {

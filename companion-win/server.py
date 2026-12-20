@@ -21,9 +21,21 @@ from typing import Set
 
 from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+from media.captions import transcribe_for_captions
+from media.ffmpeg_engine import (
+    RENDER_QUEUE,
+    EditPlan,
+    VALID_EFFECTS,
+    VALID_TRANSITIONS,
+    generate_viral_ass_subtitles,
+)
 
 BASE_DIR = Path(__file__).resolve().parent
 OVERLAY_SCRIPT = BASE_DIR / "circle_overlay.py"
+PHOTO_WORKER_SCRIPT = BASE_DIR / "media" / "photo_worker.py"
+EXPORTS_DIR = BASE_DIR / "exports"
 ALLOWLISTED_PROJECT_DIR = Path(os.getenv("NOVA_PROJECT_DIR", str(BASE_DIR.parent))).resolve()
 PAIRING_TOKEN = os.getenv("NOVA_PAIRING_TOKEN") or secrets.token_urlsafe(24)
 
@@ -118,6 +130,122 @@ async def read_git_diff(x_nova_token: str | None = Header(default=None)) -> dict
         "has_changes": bool(diff_text.strip()),
         "diff": diff_text[:30_000],
     }
+
+
+class MediaRenderRequest(BaseModel):
+    inputs: list[str]
+    output_name: str = "nova-reel.mp4"
+    transition: str = "smoothleft"
+    transition_duration: float = 0.45
+    clip_duration: float = 3.0
+    effects: list[str] = []
+    draft_480p: bool = True
+    aspect_9_16: bool = True
+    burn_captions: bool = False
+    word_highlight: bool = True
+    speed_factor: float = 1.25
+
+
+class PhotoEditRequest(BaseModel):
+    input_path: str
+    output_name: str = "nova-photo-out.png"
+    op: str = "remove_bg"
+
+
+@app.get("/media/status")
+async def media_status(x_nova_token: str | None = Header(default=None)) -> dict:
+    _verify_token(x_nova_token)
+    return {
+        **RENDER_QUEUE.status,
+        "transitions": list(VALID_TRANSITIONS),
+        "effects": list(VALID_EFFECTS),
+    }
+
+
+@app.post("/media/cancel")
+async def media_cancel(x_nova_token: str | None = Header(default=None)) -> dict:
+    _verify_token(x_nova_token)
+    return RENDER_QUEUE.cancel()
+
+
+@app.post("/media/render")
+async def media_render(
+    req: MediaRenderRequest,
+    x_nova_token: str | None = Header(default=None),
+    x_groq_key: str | None = Header(default=None),
+) -> dict:
+    _verify_token(x_nova_token)
+    EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    safe_name = Path(req.output_name).name or "nova-reel.mp4"
+    out_path = str(EXPORTS_DIR / safe_name)
+
+    ass_path: str | None = None
+    caption_backend: str | None = None
+    if req.burn_captions and req.inputs:
+        try:
+            segs, caption_backend = await asyncio.to_thread(
+                transcribe_for_captions,
+                Path(req.inputs[0]),
+                x_groq_key,
+            )
+            ass_file = EXPORTS_DIR / f"{Path(safe_name).stem}.ass"
+            generate_viral_ass_subtitles(
+                segs,
+                ass_file,
+                play_res_x=480 if (req.draft_480p and req.aspect_9_16) else 1080 if req.aspect_9_16 else 1920,
+                play_res_y=854 if (req.draft_480p and req.aspect_9_16) else 1920 if req.aspect_9_16 else 1080,
+                word_highlight=req.word_highlight,
+            )
+            ass_path = str(ass_file)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Caption transcription failed: {exc}") from exc
+
+    plan = EditPlan(
+        inputs=req.inputs,
+        output_path=out_path,
+        transition=req.transition,
+        transition_duration=req.transition_duration,
+        clip_duration=req.clip_duration,
+        effects=[e for e in req.effects if e in VALID_EFFECTS],
+        draft_480p=req.draft_480p,
+        aspect_9_16=req.aspect_9_16,
+        ass_subtitle_path=ass_path,
+        speed_factor=req.speed_factor,
+    )
+    res = await asyncio.to_thread(RENDER_QUEUE.run_render, plan)
+    if caption_backend:
+        res["caption_backend"] = caption_backend
+    await _broadcast({"type": "media_render_done", **res})
+    return res
+
+
+@app.post("/media/photo")
+async def media_photo(
+    req: PhotoEditRequest,
+    x_nova_token: str | None = Header(default=None),
+) -> dict:
+    """Runs rembg/Pillow in a short-lived isolated subprocess so 100% of RAM is freed on exit."""
+    _verify_token(x_nova_token)
+    if req.op not in ("remove_bg", "enhance", "reels_crop_9_16"):
+        raise HTTPException(status_code=400, detail="Unsupported photo op.")
+    EXPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    safe_name = Path(req.output_name).name or "nova-photo-out.png"
+    out_path = str(EXPORTS_DIR / safe_name)
+
+    proc = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, str(PHOTO_WORKER_SCRIPT), req.input_path, out_path, req.op],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    try:
+        payload = json.loads((proc.stdout or "").strip() or "{}")
+    except json.JSONDecodeError:
+        payload = {"ok": False, "error": (proc.stderr or "Photo worker failed")[-240:]}
+    if proc.returncode != 0 or not payload.get("ok"):
+        raise HTTPException(status_code=500, detail=payload.get("error", "Photo worker failed"))
+    return payload
 
 
 def _register_global_hotkey() -> None:
