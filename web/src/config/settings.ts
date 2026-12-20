@@ -2,6 +2,17 @@ import type { NovaSettings } from '../types/nova';
 
 const STORAGE_KEY = 'nova_os_settings_v1';
 
+export function getDefaultFreeAiProxyUrl(): string {
+  if (
+    typeof window !== 'undefined' &&
+    Boolean(import.meta.env?.DEV) &&
+    (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')
+  ) {
+    return '/api/freeai/v1';
+  }
+  return 'http://127.0.0.1:8765/proxy/freeai';
+}
+
 export function getDefaultCompanionProxyUrl(): string {
   if (
     typeof window !== 'undefined' &&
@@ -14,14 +25,14 @@ export function getDefaultCompanionProxyUrl(): string {
 }
 
 export const DEFAULT_SETTINGS: NovaSettings = {
-  nvidiaApiKey: '',
-  nvidiaRouteMode: 'companion',
-  companionProxyUrl: getDefaultCompanionProxyUrl(),
-  relayWorkerUrl: '',
-  nvidiaModels: {
-    fast: 'meta/llama-3.3-70b-instruct',
-    coding: 'deepseek-ai/deepseek-v4.1-flash',
-    vision: 'meta/llama-3.2-11b-vision-instruct',
+  freeAiApiKey: '',
+  freeAiRouteMode: 'proxy',
+  freeAiProxyUrl: getDefaultFreeAiProxyUrl(),
+  freeAiModels: {
+    fast: 'auto/chat:free',
+    coding: 'auto/coding:free',
+    reasoning: 'auto/reasoning:free',
+    vision: 'auto/chat:free',
   },
 
   groqApiKey: '',
@@ -29,6 +40,17 @@ export const DEFAULT_SETTINGS: NovaSettings = {
 
   openRouterApiKey: '',
   openRouterModel: 'openrouter/free',
+
+  nvidiaApiKey: '',
+  nvidiaRouteMode: 'companion',
+  companionProxyUrl: getDefaultCompanionProxyUrl(),
+  relayWorkerUrl: '',
+  nvidiaModels: {
+    fast: 'meta/llama-3.3-70b-instruct',
+    coding: 'deepseek-ai/deepseek-v4.1-flash',
+    reasoning: 'deepseek-ai/deepseek-v4.1-flash',
+    vision: 'meta/llama-3.2-11b-vision-instruct',
+  },
 
   replyLanguage: 'english',
   translatorSourceLang: 'ta-IN',
@@ -104,6 +126,7 @@ export function loadSettings(): NovaSettings {
     if (!raw) {
       return {
         ...structuredClone(DEFAULT_SETTINGS),
+        freeAiProxyUrl: getDefaultFreeAiProxyUrl(),
         companionProxyUrl: getDefaultCompanionProxyUrl(),
       };
     }
@@ -111,6 +134,15 @@ export function loadSettings(): NovaSettings {
     return {
       ...DEFAULT_SETTINGS,
       ...parsed,
+      freeAiApiKey: normalizeSecretInput(parsed.freeAiApiKey ?? ''),
+      freeAiProxyUrl:
+        typeof parsed.freeAiProxyUrl === 'string' && parsed.freeAiProxyUrl.trim()
+          ? parsed.freeAiProxyUrl.trim()
+          : getDefaultFreeAiProxyUrl(),
+      freeAiModels: {
+        ...DEFAULT_SETTINGS.freeAiModels,
+        ...(parsed.freeAiModels ?? {}),
+      },
       companionProxyUrl:
         typeof parsed.companionProxyUrl === 'string' && parsed.companionProxyUrl.trim()
           ? parsed.companionProxyUrl.trim()
@@ -139,6 +171,7 @@ export function saveSettings(settings: NovaSettings): void {
     };
     const sanitized: NovaSettings = {
       ...settings,
+      freeAiApiKey: persistKey(settings.freeAiApiKey, existing.freeAiApiKey),
       nvidiaApiKey: persistKey(settings.nvidiaApiKey, existing.nvidiaApiKey),
       groqApiKey: persistKey(settings.groqApiKey, existing.groqApiKey),
       openRouterApiKey: persistKey(settings.openRouterApiKey, existing.openRouterApiKey),

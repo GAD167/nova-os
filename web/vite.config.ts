@@ -6,6 +6,11 @@ export default defineConfig({
     port: 5173,
     host: true,
     proxy: {
+      '/api/freeai': {
+        target: 'https://www.freeai.com/api',
+        changeOrigin: true,
+        rewrite: (path) => path.replace(/^\/api\/freeai/, ''),
+      },
       '/api/nvidia': {
         target: 'https://integrate.api.nvidia.com',
         changeOrigin: true,

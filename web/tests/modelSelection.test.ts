@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { pickPreferredModel, resolveSelectableModels } from '../src/brain/providers';
-import type { ModelInfo } from '../src/types/nova';
+import {
+  pickPreferredModel,
+  resolveFreeAiBaseUrl,
+  resolveProviderOrder,
+  resolveSelectableModels,
+} from '../src/brain/providers';
+import { DEFAULT_SETTINGS } from '../src/config/settings';
+import type { ModelInfo, NovaSettings } from '../src/types/nova';
 
 const SAMPLE_MODELS: ModelInfo[] = [
   { id: 'bigcode/starcoder2-15b' },
@@ -46,5 +52,41 @@ describe('model selection helpers', () => {
   it('falls back to the very first model when no instruct/chat keywords match', () => {
     const minimal: ModelInfo[] = [{ id: 'vendor/alpha-1' }, { id: 'vendor/beta-2' }];
     expect(pickPreferredModel(minimal, 'fast', '')).toBe('vendor/alpha-1');
+  });
+
+  it('routes FreeAI as primary provider ahead of Groq, OpenRouter, and optional NVIDIA', () => {
+    const cfg: NovaSettings = {
+      ...structuredClone(DEFAULT_SETTINGS),
+      freeAiApiKey: 'freeai-key',
+      freeAiProxyUrl: '/api/freeai/v1',
+      groqApiKey: 'gsk-key',
+      openRouterApiKey: 'sk-or-key',
+      nvidiaApiKey: 'nvapi-key',
+    };
+
+    expect(resolveFreeAiBaseUrl(cfg)).toBe('/api/freeai/v1');
+    expect(resolveProviderOrder(cfg, 'fast').map((p) => p.provider)).toEqual([
+      'freeai',
+      'groq',
+      'openrouter',
+      'nvidia',
+    ]);
+    expect(resolveProviderOrder(cfg, 'coding')[0]).toEqual({
+      provider: 'freeai',
+      model: 'auto/coding:free',
+    });
+    expect(resolveProviderOrder(cfg, 'reasoning')[0]).toEqual({
+      provider: 'freeai',
+      model: 'auto/reasoning:free',
+    });
+  });
+
+  it('excludes unconfigured optional NVIDIA even when proxy URL is set', () => {
+    const cfg: NovaSettings = {
+      ...structuredClone(DEFAULT_SETTINGS),
+      freeAiApiKey: 'freeai-key',
+      nvidiaApiKey: '',
+    };
+    expect(resolveProviderOrder(cfg, 'fast').map((p) => p.provider)).toEqual(['freeai']);
   });
 });

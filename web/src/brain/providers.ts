@@ -5,6 +5,7 @@ import type {
   ModelInfo,
   ModelSlot,
   NovaSettings,
+  OpenAiTool,
   ProviderId,
 } from '../types/nova';
 import {
@@ -14,6 +15,7 @@ import {
   type ProviderAttempt,
 } from './circuitBreaker';
 
+export const FREEAI_DIRECT_URL = 'https://www.freeai.com/api/v1';
 export const NVIDIA_DIRECT_URL = 'https://integrate.api.nvidia.com/v1';
 export const GROQ_BASE_URL = 'https://api.groq.com/openai/v1';
 export const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
@@ -77,6 +79,14 @@ function trimTrailingSlash(url: string): string {
   return url.trim().replace(/\/+$/, '');
 }
 
+export function resolveFreeAiBaseUrl(settings: NovaSettings): string {
+  if (settings.freeAiRouteMode === 'proxy' && settings.freeAiProxyUrl.trim()) {
+    const base = trimTrailingSlash(settings.freeAiProxyUrl);
+    return base.endsWith('/v1') ? base : `${base}/v1`;
+  }
+  return FREEAI_DIRECT_URL;
+}
+
 export function resolveNvidiaBaseUrl(settings: NovaSettings): string {
   if (settings.nvidiaRouteMode === 'companion' && settings.companionProxyUrl.trim()) {
     const base = trimTrailingSlash(settings.companionProxyUrl);
@@ -90,12 +100,14 @@ export function resolveNvidiaBaseUrl(settings: NovaSettings): string {
 }
 
 export function getProviderBaseUrl(provider: ProviderId, settings: NovaSettings): string {
+  if (provider === 'freeai') return resolveFreeAiBaseUrl(settings);
   if (provider === 'nvidia') return resolveNvidiaBaseUrl(settings);
   if (provider === 'groq') return GROQ_BASE_URL;
   return OPENROUTER_BASE_URL;
 }
 
 export function getProviderApiKey(provider: ProviderId, settings: NovaSettings): string {
+  if (provider === 'freeai') return settings.freeAiApiKey.trim();
   if (provider === 'nvidia') return settings.nvidiaApiKey.trim();
   if (provider === 'groq') return settings.groqApiKey.trim();
   return settings.openRouterApiKey.trim();
@@ -137,9 +149,16 @@ export function pickPreferredModel(
     if (vlm) return vlm.id;
   }
 
+  if (slot === 'reasoning') {
+    const reasoner = models.find(
+      (m) => /(reasoning|think|r1|ultra|deepseek|kimi|auto\/reasoning)/i.test(m.id) && !nonChatRe.test(m.id),
+    );
+    if (reasoner) return reasoner.id;
+  }
+
   if (slot === 'coding') {
     const preferredCoder = models.find(
-      (m) => /(deepseek|[-_]coder|\bcoder\b|reasoning|ultra|kimi)/i.test(m.id) && !nonChatRe.test(m.id),
+      (m) => /(deepseek|[-_]coder|\bcoder\b|auto\/coding|reasoning|ultra|kimi)/i.test(m.id) && !nonChatRe.test(m.id),
     );
     if (preferredCoder) return preferredCoder.id;
     const coder = models.find((m) => codingRe.test(m.id) && !nonChatRe.test(m.id));
@@ -169,10 +188,10 @@ export async function fetchAvailableModels(
   const baseUrl = getProviderBaseUrl(provider, settings);
   const rawKey = getProviderApiKey(provider, settings);
 
-  if (!rawKey && provider !== 'nvidia') {
+  if (!rawKey && (provider === 'groq' || provider === 'openrouter')) {
     throw new Error(`Enter your ${provider.toUpperCase()} API key first.`);
   }
-  if (!rawKey && settings.nvidiaRouteMode === 'direct') {
+  if (!rawKey && provider === 'nvidia' && settings.nvidiaRouteMode === 'direct') {
     throw new Error('Enter your NVIDIA NIM API key (nvapi-...) first.');
   }
 
@@ -226,6 +245,7 @@ export interface StreamChatOptions {
   signal?: AbortSignal;
   temperature?: number;
   maxTokens?: number;
+  tools?: OpenAiTool[];
   onToken: (delta: string) => void;
   onBrainChange?: (badge: ActiveBrainBadge) => void;
 }
@@ -239,6 +259,7 @@ async function openChatStream(
   temperature: number,
   maxTokens: number,
   signal: AbortSignal,
+  tools?: OpenAiTool[],
 ): Promise<Response> {
   // Sanitize & validate headers BEFORE try/catch so invalid header errors surface cleanly
   // instead of being rewritten as generic network/CORS errors.
@@ -258,19 +279,24 @@ async function openChatStream(
     provider,
   );
 
+  const payload: Record<string, unknown> = {
+    model,
+    messages,
+    temperature,
+    max_tokens: maxTokens,
+    stream: true,
+  };
+  if (tools && tools.length > 0) {
+    payload.tools = tools;
+  }
+
   let res: Response;
   try {
     res = await fetch(`${baseUrl}/chat/completions`, {
       method: 'POST',
       headers,
       signal,
-      body: JSON.stringify({
-        model,
-        messages,
-        temperature,
-        max_tokens: maxTokens,
-        stream: true,
-      }),
+      body: JSON.stringify(payload),
     });
   } catch (err) {
     if (signal.aborted) {
@@ -278,8 +304,9 @@ async function openChatStream(
     }
     const reason = err instanceof Error ? err.message : 'Network error';
     const hint =
-      provider === 'nvidia' && baseUrl === NVIDIA_DIRECT_URL
-        ? ' (likely browser CORS block — use Companion Proxy or Relay Worker)'
+      (provider === 'nvidia' && baseUrl === NVIDIA_DIRECT_URL) ||
+      (provider === 'freeai' && baseUrl === FREEAI_DIRECT_URL)
+        ? ' (likely browser CORS block — use local proxy or companion proxy)'
         : '';
     throw new ProviderError(provider, `${reason}${hint}`, { retryable: true });
   }
@@ -302,58 +329,73 @@ async function openChatStream(
   return res;
 }
 
-export async function streamChatCompletion(options: StreamChatOptions): Promise<{
-  fullText: string;
-  badge: ActiveBrainBadge;
-}> {
-  const { messages, slot, settings, breaker, signal, onToken, onBrainChange } = options;
-  const temperature = options.temperature ?? 0.45;
-  const maxTokens = options.maxTokens ?? 1024;
+/**
+ * Ordered list of enabled providers for failover:
+ * Primary: FreeAI -> Backup 1: Groq -> Backup 2: OpenRouter -> Optional: NVIDIA NIM
+ */
+export function resolveProviderOrder(
+  settings: NovaSettings,
+  slot: ModelSlot,
+): Array<{ provider: ProviderId; model: string }> {
+  const order: Array<{ provider: ProviderId; model: string }> = [];
 
-  const attempts: ProviderAttempt<Response>[] = [];
-
-  const nvidiaBase = resolveNvidiaBaseUrl(settings);
-  const nvidiaKey = settings.nvidiaApiKey.trim();
-  const nvidiaUsable =
-    nvidiaKey.length > 0 || (settings.nvidiaRouteMode === 'companion' && settings.companionProxyUrl.trim().length > 0);
-
-  if (nvidiaUsable) {
-    const model = settings.nvidiaModels[slot] || settings.nvidiaModels.fast;
-    attempts.push({
-      provider: 'nvidia',
-      model,
-      run: (sig) => openChatStream('nvidia', nvidiaBase, nvidiaKey, model, messages, temperature, maxTokens, sig),
+  if (settings.freeAiApiKey.trim()) {
+    order.push({
+      provider: 'freeai',
+      model: settings.freeAiModels[slot] || settings.freeAiModels.fast || 'auto/chat:free',
     });
   }
 
   if (settings.groqApiKey.trim()) {
-    const model = settings.groqModel.trim() || 'openai/gpt-oss-120b';
-    attempts.push({
+    order.push({
       provider: 'groq',
-      model,
-      run: (sig) =>
-        openChatStream('groq', GROQ_BASE_URL, settings.groqApiKey.trim(), model, messages, temperature, maxTokens, sig),
+      model: settings.groqModel.trim() || 'openai/gpt-oss-120b',
     });
   }
 
   if (settings.openRouterApiKey.trim()) {
-    const model = settings.openRouterModel.trim() || 'openrouter/free';
-    attempts.push({
+    order.push({
       provider: 'openrouter',
+      model: settings.openRouterModel.trim() || 'openrouter/free',
+    });
+  }
+
+  if (settings.nvidiaApiKey.trim()) {
+    order.push({
+      provider: 'nvidia',
+      model: settings.nvidiaModels[slot] || settings.nvidiaModels.fast,
+    });
+  }
+
+  return order;
+}
+
+export async function streamChatCompletion(options: StreamChatOptions): Promise<{
+  fullText: string;
+  badge: ActiveBrainBadge;
+}> {
+  const { messages, slot, settings, breaker, signal, tools, onToken, onBrainChange } = options;
+  const temperature = options.temperature ?? 0.45;
+  const maxTokens = options.maxTokens ?? 1024;
+
+  const attempts: ProviderAttempt<Response>[] = resolveProviderOrder(settings, slot).map(
+    ({ provider, model }) => ({
+      provider,
       model,
       run: (sig) =>
         openChatStream(
-          'openrouter',
-          OPENROUTER_BASE_URL,
-          settings.openRouterApiKey.trim(),
+          provider,
+          getProviderBaseUrl(provider, settings),
+          getProviderApiKey(provider, settings),
           model,
           messages,
           temperature,
           maxTokens,
           sig,
+          tools,
         ),
-    });
-  }
+    }),
+  );
 
   const failover = await breaker.execute(attempts, signal);
   const badge: ActiveBrainBadge = {

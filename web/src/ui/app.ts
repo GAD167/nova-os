@@ -16,6 +16,7 @@ import {
   INVALID_HEADER_MESSAGE,
   fetchAvailableModels,
   pickPreferredModel,
+  resolveFreeAiBaseUrl,
   resolveNvidiaBaseUrl,
   resolveSelectableModels,
   streamChatCompletion,
@@ -92,6 +93,7 @@ export class NovaApp {
   private fetchedModels: Partial<Record<ProviderId, ModelInfo[]>> = {};
   private calibrationStatus = '';
   private calibrationPct = 0;
+  private freeAiFetchStatus = '';
   private modelFetchStatus = '';
   private visionStream: MediaStream | null = null;
   private visionPreviewUrl: string | null = null;
@@ -495,14 +497,18 @@ export class NovaApp {
       const shortModel = this.activeBadge.model.split('/').pop() ?? this.activeBadge.model;
       this.brainBadgeEl.textContent = `${this.activeBadge.provider.toUpperCase()} · ${shortModel.slice(0, 18)}`;
       this.brainBadgeEl.classList.toggle('fallback', this.activeBadge.fallbackUsed);
-    } else if (this.settings.nvidiaApiKey.trim()) {
-      this.brainBadgeEl.textContent = `NIM · ${this.settings.nvidiaRouteMode}`;
+    } else if (this.settings.freeAiApiKey.trim()) {
+      this.brainBadgeEl.textContent = `FREEAI · ${this.settings.freeAiRouteMode}`;
       this.brainBadgeEl.classList.remove('fallback');
     } else if (this.settings.groqApiKey.trim()) {
       this.brainBadgeEl.textContent = 'GROQ Ready';
       this.brainBadgeEl.classList.remove('fallback');
     } else if (this.settings.openRouterApiKey.trim()) {
       this.brainBadgeEl.textContent = 'OR Ready';
+      this.brainBadgeEl.classList.remove('fallback');
+    } else if (this.settings.nvidiaApiKey.trim()) {
+      this.brainBadgeEl.textContent = `NIM · ${this.settings.nvidiaRouteMode}`;
+      this.brainBadgeEl.classList.remove('fallback');
       this.brainBadgeEl.classList.remove('fallback');
     } else {
       this.brainBadgeEl.textContent = 'No Key';
@@ -848,10 +854,15 @@ export class NovaApp {
   }
 
   private renderVisionTab(): void {
+    const activeVisionModel = this.settings.freeAiApiKey.trim()
+      ? this.settings.freeAiModels.vision
+      : this.settings.nvidiaApiKey.trim()
+        ? this.settings.nvidiaModels.vision
+        : this.settings.freeAiModels.vision;
     this.drawerBodyEl.innerHTML = `
       <div class="card">
         <div class="card-title">Camera Vision AI</div>
-        <div class="muted-note">Capture a frame or upload an image. It is compressed locally and sent only to your configured Vision model (${escapeHtml(this.settings.nvidiaModels.vision)}).</div>
+        <div class="muted-note">Capture a frame or upload an image. It is compressed locally and sent only to your configured Vision model (${escapeHtml(activeVisionModel)}).</div>
         <video class="vision-video" id="vision-video" autoplay muted playsinline style="display:${this.visionStream ? 'block' : 'none'}"></video>
         ${this.visionPreviewUrl ? `<img src="${this.visionPreviewUrl}" alt="Vision capture preview" style="width:100%;border-radius:12px;max-height:220px;object-fit:contain;background:#000" />` : ''}
         <div class="row">
@@ -931,23 +942,22 @@ export class NovaApp {
   }
 
   private renderSettingsTab(): void {
-    const nimModels = resolveSelectableModels(this.fetchedModels.nvidia ?? []);
-    const renderModelOptions = (selectedId: string): string => {
-      const optStyle = 'style="background-color:#0f172a;color:#f8fafc;"';
-      if (nimModels.length === 0) {
+    const optStyle = 'style="background-color:#0f172a;color:#f8fafc;"';
+    const makeModelOptions = (models: ModelInfo[], selectedId: string): string => {
+      if (models.length === 0) {
         const current = selectedId.trim();
         return current
           ? `<option ${optStyle} value="${escapeHtml(current)}" selected>${escapeHtml(current)} (manual — fetch to load all)</option>`
           : `<option ${optStyle} value="">Fetch available models first…</option>`;
       }
-      const inList = nimModels.some((m) => m.id === selectedId);
+      const inList = models.some((m) => m.id === selectedId);
       const customOpt =
         selectedId.trim() && !inList
-          ? `<option ${optStyle} value="${escapeHtml(selectedId)}" selected>${escapeHtml(selectedId)} (custom / retired)</option>`
+          ? `<option ${optStyle} value="${escapeHtml(selectedId)}" selected>${escapeHtml(selectedId)} (custom / default)</option>`
           : '';
       return (
         customOpt +
-        nimModels
+        models
           .map(
             (m) =>
               `<option ${optStyle} value="${escapeHtml(m.id)}" ${m.id === selectedId ? 'selected' : ''}>${escapeHtml(m.id)}</option>`,
@@ -955,14 +965,17 @@ export class NovaApp {
           .join('')
       );
     };
-    const modelCountLabel =
-      nimModels.length > 0 ? ` (${nimModels.length} fetched)` : '';
+
+    const freeAiModels = resolveSelectableModels(this.fetchedModels.freeai ?? []);
+    const freeAiCountLabel = freeAiModels.length > 0 ? ` (${freeAiModels.length} fetched)` : '';
+    const nimModels = resolveSelectableModels(this.fetchedModels.nvidia ?? []);
+    const modelCountLabel = nimModels.length > 0 ? ` (${nimModels.length} fetched)` : '';
     const voices = this.speech.listVoices();
     const voiceOpts = [
-      `<option value="">Auto (Best Natural)</option>`,
+      `<option ${optStyle} value="">Auto (Best Natural)</option>`,
       ...voices.map(
         (v) =>
-          `<option value="${escapeHtml(v.name)}" ${v.name === this.settings.voiceName ? 'selected' : ''}>${escapeHtml(v.name)} (${v.lang})</option>`,
+          `<option ${optStyle} value="${escapeHtml(v.name)}" ${v.name === this.settings.voiceName ? 'selected' : ''}>${escapeHtml(v.name)} (${v.lang})</option>`,
       ),
     ].join('');
 
@@ -973,49 +986,51 @@ export class NovaApp {
     this.drawerBodyEl.innerHTML = `
       <div class="card">
         <div class="row-between">
-          <span class="card-title">Primary Brain — NVIDIA NIM</span>
-          <span class="muted-note">${escapeHtml(redactKeyStatus(this.settings.nvidiaApiKey))}</span>
+          <span class="card-title">Primary Brain — FreeAI</span>
+          <span class="muted-note">${escapeHtml(redactKeyStatus(this.settings.freeAiApiKey))}</span>
         </div>
-        <label class="field">NVIDIA NIM API Key (stored locally only)
+        <label class="field">FreeAI API Key (stored locally only)
           <div class="row" style="flex-wrap:nowrap">
-            <input id="cfg-nv-key" type="password" value="" autocomplete="off" spellcheck="false" placeholder="${this.settings.nvidiaApiKey ? 'Saved — leave blank to keep or paste new key' : 'nvapi-...'}" style="flex:1" />
-            ${this.settings.nvidiaApiKey ? `<button class="btn danger" type="button" id="btn-clear-nv-key">Clear</button>` : ''}
+            <input id="cfg-freeai-key" type="password" value="" autocomplete="off" spellcheck="false" placeholder="${this.settings.freeAiApiKey ? 'Saved — leave blank to keep or paste new key' : 'Enter FreeAI API key…'}" style="flex:1" />
+            ${this.settings.freeAiApiKey ? `<button class="btn danger" type="button" id="btn-clear-freeai-key">Clear</button>` : ''}
           </div>
         </label>
-        <label class="field">CORS Route Mode
-          <select id="cfg-route-mode">
-            <option value="companion" ${this.settings.nvidiaRouteMode === 'companion' ? 'selected' : ''}>Laptop Companion Proxy (127.0.0.1:8765 — Phase 2)</option>
-            <option value="relay" ${this.settings.nvidiaRouteMode === 'relay' ? 'selected' : ''}>Cloudflare Worker Relay URL (Mobile PWA — Phase 6)</option>
-            <option value="direct" ${this.settings.nvidiaRouteMode === 'direct' ? 'selected' : ''}>Direct Browser Endpoint (may hit CORS)</option>
+        <label class="field">Route Mode
+          <select id="cfg-freeai-route-mode" style="background-color:#0f172a;color:#f8fafc;">
+            <option ${optStyle} value="proxy" ${this.settings.freeAiRouteMode === 'proxy' ? 'selected' : ''}>Proxy (/api/freeai/v1 dev or companion-win)</option>
+            <option ${optStyle} value="direct" ${this.settings.freeAiRouteMode === 'direct' ? 'selected' : ''}>Direct (https://www.freeai.com/api/v1 — may hit CORS)</option>
           </select>
         </label>
-        <label class="field">Companion Proxy URL (supports relative paths like /api/nvidia/v1)
-          <input id="cfg-proxy-url" type="text" value="${escapeHtml(this.settings.companionProxyUrl)}" placeholder="/api/nvidia/v1 or http://127.0.0.1:8765/proxy/nvidia" />
+        <label class="field">FreeAI Proxy URL (editable, supports relative paths)
+          <input id="cfg-freeai-proxy-url" type="text" value="${escapeHtml(this.settings.freeAiProxyUrl)}" placeholder="/api/freeai/v1 or http://127.0.0.1:8765/proxy/freeai" />
         </label>
-        <label class="field">Relay Worker URL (Optional)
-          <input id="cfg-relay-url" type="url" value="${escapeHtml(this.settings.relayWorkerUrl)}" placeholder="https://nova-relay.yourname.workers.dev" />
-        </label>
-        <div class="muted-note">Active endpoint: <code>${escapeHtml(resolveNvidiaBaseUrl(this.settings))}</code></div>
+        <div class="muted-note">Active endpoint: <code>${escapeHtml(resolveFreeAiBaseUrl(this.settings))}</code></div>
         <div class="row">
-          <button class="btn primary" id="btn-fetch-models">Fetch Available Models</button>
-          <span class="muted-note" id="models-status">${escapeHtml(this.modelFetchStatus)}</span>
+          <button class="btn primary" id="btn-fetch-freeai-models">Fetch FreeAI Models</button>
+          <span class="muted-note" id="freeai-models-status">${escapeHtml(this.freeAiFetchStatus)}</span>
         </div>
-        <label class="field">Fast Voice / Chat Model${escapeHtml(modelCountLabel)}
+        <label class="field">Fast Chat Model${escapeHtml(freeAiCountLabel)}
           <div class="model-picker">
-            <select id="cfg-nv-fast-select" class="model-select" style="background-color:#0f172a;color:#f8fafc;">${renderModelOptions(this.settings.nvidiaModels.fast)}</select>
-            <input id="cfg-nv-fast" type="text" value="${escapeHtml(this.settings.nvidiaModels.fast)}" placeholder="Or type model ID manually…" autocomplete="off" spellcheck="false" />
+            <select id="cfg-freeai-fast-select" class="model-select" style="background-color:#0f172a;color:#f8fafc;">${makeModelOptions(freeAiModels, this.settings.freeAiModels.fast)}</select>
+            <input id="cfg-freeai-fast" type="text" value="${escapeHtml(this.settings.freeAiModels.fast)}" placeholder="auto/chat:free" autocomplete="off" spellcheck="false" />
           </div>
         </label>
-        <label class="field">Deep Coding / Reasoning Model${escapeHtml(modelCountLabel)}
+        <label class="field">Coding Model${escapeHtml(freeAiCountLabel)}
           <div class="model-picker">
-            <select id="cfg-nv-coding-select" class="model-select" style="background-color:#0f172a;color:#f8fafc;">${renderModelOptions(this.settings.nvidiaModels.coding)}</select>
-            <input id="cfg-nv-coding" type="text" value="${escapeHtml(this.settings.nvidiaModels.coding)}" placeholder="Or type model ID manually…" autocomplete="off" spellcheck="false" />
+            <select id="cfg-freeai-coding-select" class="model-select" style="background-color:#0f172a;color:#f8fafc;">${makeModelOptions(freeAiModels, this.settings.freeAiModels.coding)}</select>
+            <input id="cfg-freeai-coding" type="text" value="${escapeHtml(this.settings.freeAiModels.coding)}" placeholder="auto/coding:free" autocomplete="off" spellcheck="false" />
           </div>
         </label>
-        <label class="field">Vision Model (VLM)${escapeHtml(modelCountLabel)}
+        <label class="field">Reasoning Model${escapeHtml(freeAiCountLabel)}
           <div class="model-picker">
-            <select id="cfg-nv-vision-select" class="model-select" style="background-color:#0f172a;color:#f8fafc;">${renderModelOptions(this.settings.nvidiaModels.vision)}</select>
-            <input id="cfg-nv-vision" type="text" value="${escapeHtml(this.settings.nvidiaModels.vision)}" placeholder="Or type model ID manually…" autocomplete="off" spellcheck="false" />
+            <select id="cfg-freeai-reasoning-select" class="model-select" style="background-color:#0f172a;color:#f8fafc;">${makeModelOptions(freeAiModels, this.settings.freeAiModels.reasoning)}</select>
+            <input id="cfg-freeai-reasoning" type="text" value="${escapeHtml(this.settings.freeAiModels.reasoning)}" placeholder="auto/reasoning:free" autocomplete="off" spellcheck="false" />
+          </div>
+        </label>
+        <label class="field">Vision Model (image_url)${escapeHtml(freeAiCountLabel)}
+          <div class="model-picker">
+            <select id="cfg-freeai-vision-select" class="model-select" style="background-color:#0f172a;color:#f8fafc;">${makeModelOptions(freeAiModels, this.settings.freeAiModels.vision)}</select>
+            <input id="cfg-freeai-vision" type="text" value="${escapeHtml(this.settings.freeAiModels.vision)}" placeholder="auto/chat:free" autocomplete="off" spellcheck="false" />
           </div>
         </label>
       </div>
@@ -1041,6 +1056,55 @@ export class NovaApp {
           <input id="cfg-or-model" value="${escapeHtml(this.settings.openRouterModel)}" />
         </label>
       </div>
+
+      <details class="card" ${this.settings.nvidiaApiKey ? 'open' : ''}>
+        <summary class="row-between" style="cursor:pointer;list-style:none">
+          <span class="card-title">Optional Provider — NVIDIA NIM</span>
+          <span class="muted-note">${escapeHtml(redactKeyStatus(this.settings.nvidiaApiKey))}</span>
+        </summary>
+        <label class="field" style="margin-top:8px">NVIDIA NIM API Key (stored locally only)
+          <div class="row" style="flex-wrap:nowrap">
+            <input id="cfg-nv-key" type="password" value="" autocomplete="off" spellcheck="false" placeholder="${this.settings.nvidiaApiKey ? 'Saved — leave blank to keep or paste new key' : 'nvapi-...'}" style="flex:1" />
+            ${this.settings.nvidiaApiKey ? `<button class="btn danger" type="button" id="btn-clear-nv-key">Clear</button>` : ''}
+          </div>
+        </label>
+        <label class="field">CORS Route Mode
+          <select id="cfg-route-mode" style="background-color:#0f172a;color:#f8fafc;">
+            <option ${optStyle} value="companion" ${this.settings.nvidiaRouteMode === 'companion' ? 'selected' : ''}>Laptop Companion / Vite Dev Proxy</option>
+            <option ${optStyle} value="relay" ${this.settings.nvidiaRouteMode === 'relay' ? 'selected' : ''}>Cloudflare Worker Relay URL (Mobile PWA — Phase 6)</option>
+            <option ${optStyle} value="direct" ${this.settings.nvidiaRouteMode === 'direct' ? 'selected' : ''}>Direct Browser Endpoint (may hit CORS)</option>
+          </select>
+        </label>
+        <label class="field">Companion Proxy URL (supports relative paths like /api/nvidia/v1)
+          <input id="cfg-proxy-url" type="text" value="${escapeHtml(this.settings.companionProxyUrl)}" placeholder="/api/nvidia/v1 or http://127.0.0.1:8765/proxy/nvidia" />
+        </label>
+        <label class="field">Relay Worker URL (Optional)
+          <input id="cfg-relay-url" type="url" value="${escapeHtml(this.settings.relayWorkerUrl)}" placeholder="https://nova-relay.yourname.workers.dev" />
+        </label>
+        <div class="muted-note">Active endpoint: <code>${escapeHtml(resolveNvidiaBaseUrl(this.settings))}</code></div>
+        <div class="row">
+          <button class="btn" id="btn-fetch-models">Fetch NVIDIA Models</button>
+          <span class="muted-note" id="models-status">${escapeHtml(this.modelFetchStatus)}</span>
+        </div>
+        <label class="field">Fast Voice / Chat Model${escapeHtml(modelCountLabel)}
+          <div class="model-picker">
+            <select id="cfg-nv-fast-select" class="model-select" style="background-color:#0f172a;color:#f8fafc;">${makeModelOptions(nimModels, this.settings.nvidiaModels.fast)}</select>
+            <input id="cfg-nv-fast" type="text" value="${escapeHtml(this.settings.nvidiaModels.fast)}" placeholder="Or type model ID manually…" autocomplete="off" spellcheck="false" />
+          </div>
+        </label>
+        <label class="field">Deep Coding / Reasoning Model${escapeHtml(modelCountLabel)}
+          <div class="model-picker">
+            <select id="cfg-nv-coding-select" class="model-select" style="background-color:#0f172a;color:#f8fafc;">${makeModelOptions(nimModels, this.settings.nvidiaModels.coding)}</select>
+            <input id="cfg-nv-coding" type="text" value="${escapeHtml(this.settings.nvidiaModels.coding)}" placeholder="Or type model ID manually…" autocomplete="off" spellcheck="false" />
+          </div>
+        </label>
+        <label class="field">Vision Model (VLM)${escapeHtml(modelCountLabel)}
+          <div class="model-picker">
+            <select id="cfg-nv-vision-select" class="model-select" style="background-color:#0f172a;color:#f8fafc;">${makeModelOptions(nimModels, this.settings.nvidiaModels.vision)}</select>
+            <input id="cfg-nv-vision" type="text" value="${escapeHtml(this.settings.nvidiaModels.vision)}" placeholder="Or type model ID manually…" autocomplete="off" spellcheck="false" />
+          </div>
+        </label>
+      </details>
 
       <div class="card">
         <div class="card-title">Clap-to-Wake & Room Calibration</div>
@@ -1100,6 +1164,13 @@ export class NovaApp {
       });
     });
 
+    this.drawerBodyEl.querySelector('#btn-clear-freeai-key')?.addEventListener('click', () => {
+      this.settings.freeAiApiKey = '';
+      saveSettings(this.settings);
+      this.updateTopPill();
+      this.showTranscript('FreeAI key cleared.', false, true);
+      this.renderDrawer();
+    });
     this.drawerBodyEl.querySelector('#btn-clear-nv-key')?.addEventListener('click', () => {
       this.settings.nvidiaApiKey = '';
       saveSettings(this.settings);
@@ -1125,9 +1196,10 @@ export class NovaApp {
     const readInputs = (): { ok: boolean; error?: string } => {
       const keyFields: Array<{
         selector: string;
-        field: 'nvidiaApiKey' | 'groqApiKey' | 'openRouterApiKey';
+        field: 'freeAiApiKey' | 'nvidiaApiKey' | 'groqApiKey' | 'openRouterApiKey';
         headerName: string;
       }> = [
+        { selector: '#cfg-freeai-key', field: 'freeAiApiKey', headerName: 'Authorization' },
         { selector: '#cfg-nv-key', field: 'nvidiaApiKey', headerName: 'Authorization' },
         { selector: '#cfg-groq-key', field: 'groqApiKey', headerName: 'Authorization' },
         { selector: '#cfg-or-key', field: 'openRouterApiKey', headerName: 'Authorization' },
@@ -1148,6 +1220,13 @@ export class NovaApp {
         }
         this.settings[kf.field] = resolved.value;
       }
+
+      this.settings.freeAiRouteMode = this.val('#cfg-freeai-route-mode') as NovaSettings['freeAiRouteMode'];
+      this.settings.freeAiProxyUrl = this.val('#cfg-freeai-proxy-url').trim();
+      this.settings.freeAiModels.fast = this.val('#cfg-freeai-fast').trim();
+      this.settings.freeAiModels.coding = this.val('#cfg-freeai-coding').trim();
+      this.settings.freeAiModels.reasoning = this.val('#cfg-freeai-reasoning').trim();
+      this.settings.freeAiModels.vision = this.val('#cfg-freeai-vision').trim();
 
       this.settings.nvidiaRouteMode = this.val('#cfg-route-mode') as NovaSettings['nvidiaRouteMode'];
       this.settings.companionProxyUrl = this.val('#cfg-proxy-url').trim();
@@ -1170,25 +1249,34 @@ export class NovaApp {
       return { ok: true };
     };
 
-    // Two-way sync between each dark-mode <select> dropdown and manual text input
+    // Two-way sync between dark-mode <select> dropdowns and manual text inputs
     const saveBtn = this.drawerBodyEl.querySelector<HTMLButtonElement>('#btn-save-settings');
-    const modelSlots: Array<{ slot: ModelSlot; selectId: string; inputId: string }> = [
-      { slot: 'fast', selectId: '#cfg-nv-fast-select', inputId: '#cfg-nv-fast' },
-      { slot: 'coding', selectId: '#cfg-nv-coding-select', inputId: '#cfg-nv-coding' },
-      { slot: 'vision', selectId: '#cfg-nv-vision-select', inputId: '#cfg-nv-vision' },
+    const syncedPickers: Array<{
+      group: 'freeAiModels' | 'nvidiaModels';
+      slot: ModelSlot;
+      selectId: string;
+      inputId: string;
+    }> = [
+      { group: 'freeAiModels', slot: 'fast', selectId: '#cfg-freeai-fast-select', inputId: '#cfg-freeai-fast' },
+      { group: 'freeAiModels', slot: 'coding', selectId: '#cfg-freeai-coding-select', inputId: '#cfg-freeai-coding' },
+      { group: 'freeAiModels', slot: 'reasoning', selectId: '#cfg-freeai-reasoning-select', inputId: '#cfg-freeai-reasoning' },
+      { group: 'freeAiModels', slot: 'vision', selectId: '#cfg-freeai-vision-select', inputId: '#cfg-freeai-vision' },
+      { group: 'nvidiaModels', slot: 'fast', selectId: '#cfg-nv-fast-select', inputId: '#cfg-nv-fast' },
+      { group: 'nvidiaModels', slot: 'coding', selectId: '#cfg-nv-coding-select', inputId: '#cfg-nv-coding' },
+      { group: 'nvidiaModels', slot: 'vision', selectId: '#cfg-nv-vision-select', inputId: '#cfg-nv-vision' },
     ];
-    for (const { slot, selectId, inputId } of modelSlots) {
+    for (const { group, slot, selectId, inputId } of syncedPickers) {
       const sel = this.drawerBodyEl.querySelector<HTMLSelectElement>(selectId);
       const inp = this.drawerBodyEl.querySelector<HTMLInputElement>(inputId);
       if (sel && inp) {
         sel.addEventListener('change', () => {
           inp.value = sel.value;
-          this.settings.nvidiaModels[slot] = sel.value.trim();
+          this.settings[group][slot] = sel.value.trim();
           if (saveBtn) saveBtn.disabled = false;
         });
         inp.addEventListener('input', () => {
           const typed = inp.value.trim();
-          this.settings.nvidiaModels[slot] = typed;
+          this.settings[group][slot] = typed;
           if (Array.from(sel.options).some((opt) => opt.value === typed)) {
             sel.value = typed;
           }
@@ -1208,6 +1296,47 @@ export class NovaApp {
       this.hologram.setQualityTier(this.settings.qualityTier);
       this.updateTopPill();
       this.showTranscript('Settings saved locally.', false, true);
+      this.renderDrawer();
+    });
+
+    this.drawerBodyEl.querySelector('#btn-fetch-freeai-models')?.addEventListener('click', async () => {
+      const check = readInputs();
+      if (!check.ok) {
+        const msg = check.error ?? INVALID_HEADER_MESSAGE;
+        this.freeAiFetchStatus = msg;
+        this.showTranscript(msg, true, true);
+        this.renderDrawer();
+        return;
+      }
+      saveSettings(this.settings);
+      this.freeAiFetchStatus = 'Fetching…';
+      this.renderDrawer();
+      try {
+        const list = await fetchAvailableModels('freeai', this.settings);
+        this.fetchedModels.freeai = list;
+        const autoSelected: string[] = [];
+        const slots: ModelSlot[] = ['fast', 'coding', 'reasoning', 'vision'];
+        for (const slot of slots) {
+          const prev = this.settings.freeAiModels[slot];
+          // Keep FreeAI virtual routers like auto/*:free intact when valid
+          if (prev.startsWith('auto/') && prev.endsWith(':free')) continue;
+          const picked = pickPreferredModel(list, slot, prev);
+          if (picked && picked !== prev) {
+            this.settings.freeAiModels[slot] = picked;
+            autoSelected.push(`${slot} → ${picked}`);
+          }
+        }
+        if (autoSelected.length > 0) {
+          saveSettings(this.settings);
+          this.freeAiFetchStatus = `Loaded ${list.length} models · Auto-selected ${autoSelected.length}`;
+        } else {
+          this.freeAiFetchStatus = `Loaded ${list.length} models`;
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Fetch failed';
+        this.freeAiFetchStatus = msg;
+        this.showTranscript(msg, true, true);
+      }
       this.renderDrawer();
     });
 

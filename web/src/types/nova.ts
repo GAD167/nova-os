@@ -27,9 +27,11 @@ export type NovaState =
   | 'EXECUTING'
   | 'MUTED';
 
-export type ProviderId = 'nvidia' | 'groq' | 'openrouter';
+export type ProviderId = 'freeai' | 'groq' | 'openrouter' | 'nvidia';
 
-export type ModelSlot = 'fast' | 'coding' | 'vision';
+export type ModelSlot = 'fast' | 'coding' | 'reasoning' | 'vision';
+
+export type FreeAiRouteMode = 'proxy' | 'direct';
 
 export type NvidiaRouteMode = 'companion' | 'relay' | 'direct';
 
@@ -40,21 +42,36 @@ export type ReplyLanguage = 'english' | 'tanglish';
 export interface ProviderModels {
   fast: string;
   coding: string;
+  reasoning: string;
   vision: string;
 }
 
+export interface OpenAiTool {
+  type: 'function';
+  function: {
+    name: string;
+    description?: string;
+    parameters?: Record<string, unknown>;
+  };
+}
+
 export interface NovaSettings {
-  nvidiaApiKey: string;
-  nvidiaRouteMode: NvidiaRouteMode;
-  companionProxyUrl: string;
-  relayWorkerUrl: string;
-  nvidiaModels: ProviderModels;
+  freeAiApiKey: string;
+  freeAiRouteMode: FreeAiRouteMode;
+  freeAiProxyUrl: string;
+  freeAiModels: ProviderModels;
 
   groqApiKey: string;
   groqModel: string;
 
   openRouterApiKey: string;
   openRouterModel: string;
+
+  nvidiaApiKey: string;
+  nvidiaRouteMode: NvidiaRouteMode;
+  companionProxyUrl: string;
+  relayWorkerUrl: string;
+  nvidiaModels: ProviderModels;
 
   replyLanguage: ReplyLanguage;
   translatorTargetLang: string;
