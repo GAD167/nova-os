@@ -1,5 +1,9 @@
+import dns from 'node:dns';
 import { defineConfig } from 'vitest/config';
 import { VitePWA } from 'vite-plugin-pwa';
+
+// Prefer IPv4 so Node's HTTP proxy doesn't stall on broken/slow IPv6 routes
+dns.setDefaultResultOrder('ipv4first');
 
 export default defineConfig({
   server: {
@@ -9,11 +13,31 @@ export default defineConfig({
       '/api/freeai': {
         target: 'https://www.freeai.com/api',
         changeOrigin: true,
+        timeout: 30000,
+        proxyTimeout: 30000,
+        headers: {
+          'Accept-Encoding': 'identity',
+        },
         rewrite: (path) => path.replace(/^\/api\/freeai/, ''),
+        configure: (proxy) => {
+          proxy.on('proxyRes', (proxyRes) => {
+            const contentType = String(proxyRes.headers['content-type'] ?? '');
+            if (contentType.includes('text/event-stream')) {
+              proxyRes.headers['cache-control'] = 'no-cache, no-transform';
+              proxyRes.headers['x-accel-buffering'] = 'no';
+              delete proxyRes.headers['content-encoding'];
+            }
+          });
+        },
       },
       '/api/nvidia': {
         target: 'https://integrate.api.nvidia.com',
         changeOrigin: true,
+        timeout: 30000,
+        proxyTimeout: 30000,
+        headers: {
+          'Accept-Encoding': 'identity',
+        },
         rewrite: (path) => path.replace(/^\/api\/nvidia/, ''),
       },
     },

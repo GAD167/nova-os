@@ -52,6 +52,8 @@ export const DEFAULT_SETTINGS: NovaSettings = {
     vision: 'meta/llama-3.2-11b-vision-instruct',
   },
 
+  firstByteTimeoutMs: 25_000,
+
   replyLanguage: 'english',
   translatorSourceLang: 'ta-IN',
   translatorTargetLang: 'en-US',
@@ -154,6 +156,10 @@ export function loadSettings(): NovaSettings {
         ...DEFAULT_SETTINGS.nvidiaModels,
         ...(parsed.nvidiaModels ?? {}),
       },
+      firstByteTimeoutMs:
+        typeof parsed.firstByteTimeoutMs === 'number' && Number.isFinite(parsed.firstByteTimeoutMs)
+          ? Math.max(2_000, Math.min(120_000, Math.round(parsed.firstByteTimeoutMs)))
+          : DEFAULT_SETTINGS.firstByteTimeoutMs,
     };
   } catch {
     return structuredClone(DEFAULT_SETTINGS);

@@ -73,6 +73,8 @@ export interface NovaSettings {
   relayWorkerUrl: string;
   nvidiaModels: ProviderModels;
 
+  firstByteTimeoutMs: number;
+
   replyLanguage: ReplyLanguage;
   translatorTargetLang: string;
   translatorSourceLang: string;

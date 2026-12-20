@@ -46,7 +46,7 @@ export class ProviderCircuitBreaker {
   private readonly states = new Map<ProviderId, BreakerState>();
   private readonly failureThreshold: number;
   private readonly cooldownMs: number;
-  private readonly timeoutMs: number;
+  private timeoutMs: number;
   private readonly now: () => number;
 
   constructor(options?: {
@@ -57,8 +57,18 @@ export class ProviderCircuitBreaker {
   }) {
     this.failureThreshold = options?.failureThreshold ?? 2;
     this.cooldownMs = options?.cooldownMs ?? 30_000;
-    this.timeoutMs = options?.timeoutMs ?? 8_000;
+    this.timeoutMs = options?.timeoutMs ?? 25_000;
     this.now = options?.now ?? (() => Date.now());
+  }
+
+  getTimeoutMs(): number {
+    return this.timeoutMs;
+  }
+
+  setTimeoutMs(ms: number): void {
+    if (Number.isFinite(ms)) {
+      this.timeoutMs = Math.max(2_000, Math.min(120_000, Math.round(ms)));
+    }
   }
 
   isOpen(provider: ProviderId): boolean {

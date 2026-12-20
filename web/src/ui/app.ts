@@ -63,14 +63,16 @@ export class NovaApp {
   private readonly hudRoot: HTMLElement;
   private readonly analyser = new AudioAnalyser();
   private readonly fsm = new NovaStateMachine('IDLE_ARMED', { echoCooldownMs: 350 });
-  private readonly breaker = new ProviderCircuitBreaker({ timeoutMs: 8000 });
+  private settings: NovaSettings = loadSettings();
+  private readonly breaker = new ProviderCircuitBreaker({
+    timeoutMs: this.settings.firstByteTimeoutMs,
+  });
   private readonly translator = new TranslatorSession();
   private readonly hologram: AetherFluxHologram;
   private readonly speech: SpeechService;
   private readonly clap: ClapEngine;
   private readonly gestures: GestureEngine;
 
-  private settings: NovaSettings = loadSettings();
   private activeDrawerTab: DrawerTab = 'settings';
   private drawerOpen = false;
   private inputOpen = false;
@@ -1004,6 +1006,10 @@ export class NovaApp {
         <label class="field">FreeAI Proxy URL (editable, supports relative paths)
           <input id="cfg-freeai-proxy-url" type="text" value="${escapeHtml(this.settings.freeAiProxyUrl)}" placeholder="/api/freeai/v1 or http://127.0.0.1:8765/proxy/freeai" />
         </label>
+        <label class="field">First-Byte Timeout (ms)
+          <input id="cfg-timeout-ms" type="number" min="2000" max="120000" step="1000" value="${this.settings.firstByteTimeoutMs}" />
+          <span class="muted-note">Default 25000 ms (25 s) for free auto-routed providers.</span>
+        </label>
         <div class="muted-note">Active endpoint: <code>${escapeHtml(resolveFreeAiBaseUrl(this.settings))}</code></div>
         <div class="row">
           <button class="btn primary" id="btn-fetch-freeai-models">Fetch FreeAI Models</button>
@@ -1236,6 +1242,11 @@ export class NovaApp {
       this.settings.nvidiaModels.vision = this.val('#cfg-nv-vision').trim();
       this.settings.groqModel = this.val('#cfg-groq-model').trim();
       this.settings.openRouterModel = this.val('#cfg-or-model').trim();
+      const rawTimeout = Number(this.val('#cfg-timeout-ms'));
+      if (Number.isFinite(rawTimeout) && rawTimeout >= 2000) {
+        this.settings.firstByteTimeoutMs = Math.min(120_000, Math.round(rawTimeout));
+        this.breaker.setTimeoutMs(this.settings.firstByteTimeoutMs);
+      }
       this.settings.replyLanguage = this.val('#cfg-lang') as NovaSettings['replyLanguage'];
       this.settings.voiceName = this.val('#cfg-voice');
       this.settings.qualityTier = this.val('#cfg-quality') as NovaSettings['qualityTier'];
