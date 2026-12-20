@@ -1,0 +1,129 @@
+export type HologramForm =
+  | 'ambient'
+  | 'coding'
+  | 'vision'
+  | 'creative'
+  | 'translator'
+  | 'schedule'
+  | 'confirm';
+
+export const HOLOGRAM_FORMS: readonly HologramForm[] = [
+  'ambient',
+  'coding',
+  'vision',
+  'creative',
+  'translator',
+  'schedule',
+  'confirm',
+] as const;
+
+export type NovaState =
+  | 'IDLE_ARMED'
+  | 'WAKE_TRIGGERED'
+  | 'LISTENING'
+  | 'THINKING'
+  | 'SPEAKING'
+  | 'AWAITING_CONFIRM'
+  | 'EXECUTING'
+  | 'MUTED';
+
+export type ProviderId = 'nvidia' | 'groq' | 'openrouter';
+
+export type ModelSlot = 'fast' | 'coding' | 'vision';
+
+export type NvidiaRouteMode = 'companion' | 'relay' | 'direct';
+
+export type QualityTier = 'high' | 'balanced' | 'low';
+
+export type ReplyLanguage = 'english' | 'tanglish';
+
+export interface ProviderModels {
+  fast: string;
+  coding: string;
+  vision: string;
+}
+
+export interface NovaSettings {
+  nvidiaApiKey: string;
+  nvidiaRouteMode: NvidiaRouteMode;
+  companionProxyUrl: string;
+  relayWorkerUrl: string;
+  nvidiaModels: ProviderModels;
+
+  groqApiKey: string;
+  groqModel: string;
+
+  openRouterApiKey: string;
+  openRouterModel: string;
+
+  replyLanguage: ReplyLanguage;
+  translatorTargetLang: string;
+  translatorSourceLang: string;
+  voiceName: string;
+  speechRate: number;
+
+  clapEnabled: boolean;
+  voiceWakeEnabled: boolean;
+  clapSnrThreshold: number;
+  clapAmbientFloor: number;
+  clapZcrThreshold: number;
+
+  gestureEnabled: boolean;
+  qualityTier: QualityTier | 'auto';
+}
+
+export interface ChatMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string | ContentPart[];
+}
+
+export type ContentPart =
+  | { type: 'text'; text: string }
+  | { type: 'image_url'; image_url: { url: string } };
+
+export interface ModelInfo {
+  id: string;
+  label?: string;
+}
+
+export interface ActiveBrainBadge {
+  provider: ProviderId;
+  model: string;
+  latencyMs?: number;
+  fallbackUsed: boolean;
+  error?: string;
+}
+
+export interface TranslationEntry {
+  id: string;
+  timestamp: number;
+  sourceLang: string;
+  targetLang: string;
+  sourceText: string;
+  translatedText: string;
+}
+
+export interface ActionEnvelope {
+  id: string;
+  action: string;
+  params: Record<string, unknown>;
+  risk: 'LOW' | 'MEDIUM' | 'HIGH';
+  summary: string;
+  onConfirm: () => Promise<void> | void;
+  onCancel?: () => void;
+}
+
+export interface FftBands {
+  bass: number;
+  mid: number;
+  high: number;
+  energy: number;
+}
+
+export type GestureEvent =
+  | { type: 'orbit'; dx: number; dy: number }
+  | { type: 'zoom'; delta: number }
+  | { type: 'stop' }
+  | { type: 'swipe'; direction: 'left' | 'right' }
+  | { type: 'grab'; active: boolean; x: number; y: number }
+  | { type: 'wave' };

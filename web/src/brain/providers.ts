@@ -1,0 +1,271 @@
+import type {
+  ActiveBrainBadge,
+  ChatMessage,
+  ModelInfo,
+  ModelSlot,
+  NovaSettings,
+  ProviderId,
+} from '../types/nova';
+import {
+  ProviderCircuitBreaker,
+  ProviderError,
+  isRetryableHttpStatus,
+  type ProviderAttempt,
+} from './circuitBreaker';
+
+export const NVIDIA_DIRECT_URL = 'https://integrate.api.nvidia.com/v1';
+export const GROQ_BASE_URL = 'https://api.groq.com/openai/v1';
+export const OPENROUTER_BASE_URL = 'https://openrouter.ai/api/v1';
+
+function trimTrailingSlash(url: string): string {
+  return url.trim().replace(/\/+$/, '');
+}
+
+export function resolveNvidiaBaseUrl(settings: NovaSettings): string {
+  if (settings.nvidiaRouteMode === 'companion' && settings.companionProxyUrl.trim()) {
+    const base = trimTrailingSlash(settings.companionProxyUrl);
+    return base.endsWith('/v1') ? base : `${base}/v1`;
+  }
+  if (settings.nvidiaRouteMode === 'relay' && settings.relayWorkerUrl.trim()) {
+    const base = trimTrailingSlash(settings.relayWorkerUrl);
+    return base.endsWith('/v1') ? base : `${base}/v1`;
+  }
+  return NVIDIA_DIRECT_URL;
+}
+
+export function getProviderBaseUrl(provider: ProviderId, settings: NovaSettings): string {
+  if (provider === 'nvidia') return resolveNvidiaBaseUrl(settings);
+  if (provider === 'groq') return GROQ_BASE_URL;
+  return OPENROUTER_BASE_URL;
+}
+
+export function getProviderApiKey(provider: ProviderId, settings: NovaSettings): string {
+  if (provider === 'nvidia') return settings.nvidiaApiKey.trim();
+  if (provider === 'groq') return settings.groqApiKey.trim();
+  return settings.openRouterApiKey.trim();
+}
+
+export async function fetchAvailableModels(
+  provider: ProviderId,
+  settings: NovaSettings,
+): Promise<ModelInfo[]> {
+  const baseUrl = getProviderBaseUrl(provider, settings);
+  const apiKey = getProviderApiKey(provider, settings);
+
+  if (!apiKey && provider !== 'nvidia') {
+    throw new Error(`Enter your ${provider.toUpperCase()} API key first.`);
+  }
+  if (!apiKey && settings.nvidiaRouteMode === 'direct') {
+    throw new Error('Enter your NVIDIA NIM API key (nvapi-...) first.');
+  }
+
+  const headers: Record<string, string> = {};
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+
+  let res: Response;
+  try {
+    res = await fetch(`${baseUrl}/models`, { method: 'GET', headers });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : 'Network error';
+    if (provider === 'nvidia' && settings.nvidiaRouteMode === 'direct') {
+      throw new Error(
+        `CORS/Network blocked direct NVIDIA NIM request (${reason}). Switch Route Mode to Companion Proxy (Phase 2) or Cloudflare Relay URL.`,
+      );
+    }
+    throw new Error(`Could not reach ${provider.toUpperCase()} at ${baseUrl}: ${reason}`);
+  }
+
+  if (!res.ok) {
+    const text = await res.text().catch(() => '');
+    throw new Error(`${provider.toUpperCase()} HTTP ${res.status}: ${text.slice(0, 180) || res.statusText}`);
+  }
+
+  const json = (await res.json()) as { data?: Array<{ id: string; name?: string }> };
+  const rows = Array.isArray(json.data) ? json.data : [];
+
+  const models = rows
+    .filter((m) => typeof m.id === 'string' && m.id.length > 0)
+    .map((m) => ({ id: m.id, label: m.name ?? m.id }))
+    .sort((a, b) => a.id.localeCompare(b.id));
+
+  if (provider === 'openrouter') {
+    const freeOnly = models.filter((m) => m.id === 'openrouter/free' || m.id.endsWith(':free'));
+    if (freeOnly.length > 0) return freeOnly;
+  }
+
+  return models;
+}
+
+export interface StreamChatOptions {
+  messages: ChatMessage[];
+  slot: ModelSlot;
+  settings: NovaSettings;
+  breaker: ProviderCircuitBreaker;
+  signal?: AbortSignal;
+  temperature?: number;
+  maxTokens?: number;
+  onToken: (delta: string) => void;
+  onBrainChange?: (badge: ActiveBrainBadge) => void;
+}
+
+async function openChatStream(
+  provider: ProviderId,
+  baseUrl: string,
+  apiKey: string,
+  model: string,
+  messages: ChatMessage[],
+  temperature: number,
+  maxTokens: number,
+  signal: AbortSignal,
+): Promise<Response> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+  if (provider === 'openrouter') {
+    headers['HTTP-Referer'] = typeof window !== 'undefined' ? window.location.origin : 'https://nova-os.local';
+    headers['X-Title'] = 'NOVA OS';
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(`${baseUrl}/chat/completions`, {
+      method: 'POST',
+      headers,
+      signal,
+      body: JSON.stringify({
+        model,
+        messages,
+        temperature,
+        max_tokens: maxTokens,
+        stream: true,
+      }),
+    });
+  } catch (err) {
+    if (signal.aborted) {
+      throw err;
+    }
+    const reason = err instanceof Error ? err.message : 'Network error';
+    const hint =
+      provider === 'nvidia' && baseUrl === NVIDIA_DIRECT_URL
+        ? ' (likely browser CORS block — use Companion Proxy or Relay Worker)'
+        : '';
+    throw new ProviderError(provider, `${reason}${hint}`, { retryable: true });
+  }
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    const snippet = errText.slice(0, 180) || res.statusText;
+    throw new ProviderError(provider, `HTTP ${res.status}: ${snippet}`, {
+      status: res.status,
+      retryable: isRetryableHttpStatus(res.status),
+    });
+  }
+
+  if (!res.body) {
+    throw new ProviderError(provider, 'Response body was empty (no stream available)', {
+      retryable: true,
+    });
+  }
+
+  return res;
+}
+
+export async function streamChatCompletion(options: StreamChatOptions): Promise<{
+  fullText: string;
+  badge: ActiveBrainBadge;
+}> {
+  const { messages, slot, settings, breaker, signal, onToken, onBrainChange } = options;
+  const temperature = options.temperature ?? 0.45;
+  const maxTokens = options.maxTokens ?? 1024;
+
+  const attempts: ProviderAttempt<Response>[] = [];
+
+  const nvidiaBase = resolveNvidiaBaseUrl(settings);
+  const nvidiaKey = settings.nvidiaApiKey.trim();
+  const nvidiaUsable =
+    nvidiaKey.length > 0 || (settings.nvidiaRouteMode === 'companion' && settings.companionProxyUrl.trim().length > 0);
+
+  if (nvidiaUsable) {
+    const model = settings.nvidiaModels[slot] || settings.nvidiaModels.fast;
+    attempts.push({
+      provider: 'nvidia',
+      model,
+      run: (sig) => openChatStream('nvidia', nvidiaBase, nvidiaKey, model, messages, temperature, maxTokens, sig),
+    });
+  }
+
+  if (settings.groqApiKey.trim()) {
+    const model = settings.groqModel.trim() || 'openai/gpt-oss-120b';
+    attempts.push({
+      provider: 'groq',
+      model,
+      run: (sig) =>
+        openChatStream('groq', GROQ_BASE_URL, settings.groqApiKey.trim(), model, messages, temperature, maxTokens, sig),
+    });
+  }
+
+  if (settings.openRouterApiKey.trim()) {
+    const model = settings.openRouterModel.trim() || 'openrouter/free';
+    attempts.push({
+      provider: 'openrouter',
+      model,
+      run: (sig) =>
+        openChatStream(
+          'openrouter',
+          OPENROUTER_BASE_URL,
+          settings.openRouterApiKey.trim(),
+          model,
+          messages,
+          temperature,
+          maxTokens,
+          sig,
+        ),
+    });
+  }
+
+  const failover = await breaker.execute(attempts, signal);
+  const badge: ActiveBrainBadge = {
+    provider: failover.provider,
+    model: failover.model,
+    latencyMs: failover.latencyMs,
+    fallbackUsed: failover.fallbackUsed,
+  };
+  onBrainChange?.(badge);
+
+  const reader = failover.value.body!.getReader();
+  const decoder = new TextDecoder();
+  let sseBuffer = '';
+  let fullText = '';
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    sseBuffer += decoder.decode(value, { stream: true });
+
+    const lines = sseBuffer.split(/\r?\n/);
+    sseBuffer = lines.pop() ?? '';
+
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed.startsWith('data:')) continue;
+      const payload = trimmed.slice(5).trim();
+      if (!payload || payload === '[DONE]') continue;
+
+      try {
+        const json = JSON.parse(payload) as {
+          choices?: Array<{ delta?: { content?: string }; text?: string }>;
+        };
+        const delta = json.choices?.[0]?.delta?.content ?? json.choices?.[0]?.text ?? '';
+        if (delta) {
+          fullText += delta;
+          onToken(delta);
+        }
+      } catch {
+        // Ignore partial non-JSON heartbeat lines
+      }
+    }
+  }
+
+  return { fullText, badge };
+}

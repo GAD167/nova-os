@@ -1,0 +1,1165 @@
+import { AudioAnalyser } from '../audio/analyser';
+import { ClapEngine } from '../audio/clapEngine';
+import { NovaStateMachine } from '../audio/stateMachine';
+import { ProviderCircuitBreaker } from '../brain/circuitBreaker';
+import {
+  extractCompletedSentences,
+  parseFormTags,
+  stripIncompleteFormTag,
+} from '../brain/formParser';
+import {
+  buildNovaSystemPrompt,
+  buildTranslatorSystemPrompt,
+  inferFormFromPrompt,
+} from '../brain/prompts';
+import {
+  fetchAvailableModels,
+  resolveNvidiaBaseUrl,
+  streamChatCompletion,
+} from '../brain/providers';
+import { loadSettings, redactKeyStatus, saveSettings } from '../config/settings';
+import { GestureEngine } from '../gestures/gestureEngine';
+import { AetherFluxHologram, type HologramTelemetry } from '../hologram/aetherFlux';
+import { FORM_CONFIGS } from '../hologram/forms';
+import {
+  HOLOGRAM_FORMS,
+  type ActionEnvelope,
+  type ActiveBrainBadge,
+  type ChatMessage,
+  type GestureEvent,
+  type HologramForm,
+  type ModelInfo,
+  type ModelSlot,
+  type NovaSettings,
+  type NovaState,
+  type ProviderId,
+} from '../types/nova';
+import { SpeechService } from '../voice/speechService';
+import {
+  TRANSLATOR_LANGUAGES,
+  TranslatorSession,
+  languageLabel,
+} from '../voice/translator';
+import { ICONS } from './icons';
+
+type DrawerTab = 'chat' | 'translator' | 'vision' | 'settings';
+
+interface ChatLogItem {
+  role: 'user' | 'assistant' | 'error';
+  text: string;
+}
+
+export class NovaApp {
+  private readonly hudRoot: HTMLElement;
+  private readonly analyser = new AudioAnalyser();
+  private readonly fsm = new NovaStateMachine('IDLE_ARMED', { echoCooldownMs: 350 });
+  private readonly breaker = new ProviderCircuitBreaker({ timeoutMs: 8000 });
+  private readonly translator = new TranslatorSession();
+  private readonly hologram: AetherFluxHologram;
+  private readonly speech: SpeechService;
+  private readonly clap: ClapEngine;
+  private readonly gestures: GestureEngine;
+
+  private settings: NovaSettings = loadSettings();
+  private activeDrawerTab: DrawerTab = 'settings';
+  private drawerOpen = false;
+  private inputOpen = false;
+  private activeAbort: AbortController | null = null;
+  private activeConfirm: ActionEnvelope | null = null;
+
+  private activeBadge: ActiveBrainBadge | null = null;
+  private telemetry: HologramTelemetry = {
+    fps: 60,
+    tier: 'high',
+    form: 'ambient',
+    particles: 1200,
+  };
+  private clapStatusText = 'Clap Off';
+  private gestureStatusText = 'Gestures Off';
+  private transcriptFadeTimer: number | null = null;
+
+  private readonly history: ChatMessage[] = [];
+  private readonly chatLog: ChatLogItem[] = [];
+  private fetchedModels: Partial<Record<ProviderId, ModelInfo[]>> = {};
+  private calibrationStatus = '';
+  private calibrationPct = 0;
+  private modelFetchStatus = '';
+  private visionStream: MediaStream | null = null;
+  private visionPreviewUrl: string | null = null;
+
+  // Cached HUD DOM refs
+  private clockEl!: HTMLElement;
+  private statusDotEl!: HTMLElement;
+  private wakeStatusEl!: HTMLElement;
+  private brainBadgeEl!: HTMLElement;
+  private fpsEl!: HTMLElement;
+  private camChipEl!: HTMLElement;
+  private formChipEl!: HTMLElement;
+  private transcriptEl!: HTMLElement;
+  private quickInputBar!: HTMLElement;
+  private quickInputEl!: HTMLInputElement;
+  private micBtn!: HTMLButtonElement;
+  private translatorBtn!: HTMLButtonElement;
+  private gestureBtn!: HTMLButtonElement;
+  private drawerBackdrop!: HTMLElement;
+  private drawerEl!: HTMLElement;
+  private drawerBodyEl!: HTMLElement;
+
+  constructor(canvas: HTMLCanvasElement, hudRoot: HTMLElement) {
+    this.hudRoot = hudRoot;
+    this.translator.sourceLang = this.settings.translatorSourceLang;
+    this.translator.targetLang = this.settings.translatorTargetLang;
+
+    this.hologram = new AetherFluxHologram(canvas, {
+      sampleBands: (dt) => this.analyser.sample(dt),
+      initialTier: this.settings.qualityTier,
+      onTelemetry: (t) => {
+        this.telemetry = t;
+        this.updateTopPill();
+      },
+    });
+
+    this.speech = new SpeechService(this.analyser, {
+      onInterim: (text) => this.showTranscript(`“${text}…”`, false, false),
+      onFinal: (text) => {
+        this.showTranscript(text, false, true);
+        void this.handleUserPrompt(text);
+      },
+      onWakePhrase: () => this.triggerWake('voice_wake'),
+      onError: (err) => this.showTranscript(err, true, true),
+      onSpeakingChange: (speaking) => {
+        if (!speaking && this.fsm.state === 'SPEAKING') {
+          this.fsm.transition('IDLE_ARMED', 'speech_complete');
+          this.clap.syncArmedState();
+        }
+      },
+    });
+    this.speech.setVoiceConfig(this.settings.voiceName, this.settings.speechRate);
+
+    this.clap = new ClapEngine(this.fsm, {
+      onDoubleClap: ({ gapMs }) => {
+        this.triggerWake(`double_clap_${gapMs}ms`);
+      },
+      onStatusChange: (active, error) => {
+        this.clapStatusText = error ? 'Clap Error' : active ? 'Clap Armed' : 'Clap Off';
+        if (error) this.showTranscript(`Clap mic: ${error}`, true, true);
+        this.updateTopPill();
+      },
+      onMeter: ({ peak }) => {
+        const meterFill = this.drawerEl?.querySelector<HTMLElement>('#clap-meter-fill');
+        if (meterFill) {
+          const pct = Math.min(100, Math.round(peak * 320));
+          meterFill.style.width = `${pct}%`;
+        }
+      },
+    });
+
+    this.gestures = new GestureEngine({
+      onGesture: (ev) => this.handleGesture(ev),
+      onStatus: (active, label, error) => {
+        this.gestureStatusText = label;
+        this.gestureBtn?.classList.toggle('active', active);
+        this.camChipEl.style.display = active ? 'inline-flex' : 'none';
+        if (error) this.showTranscript(`Gestures: ${error}`, true, true);
+        this.updateTopPill();
+      },
+    });
+
+    this.fsm.subscribe(({ to }) => this.onStateChange(to));
+
+    this.renderShell();
+    this.updateClock();
+    window.setInterval(() => this.updateClock(), 1000);
+    this.updateTopPill();
+    this.renderFormChip();
+    this.renderDrawer();
+
+    // Register subtle keyboard shortcuts
+    window.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        if (this.drawerOpen) this.closeDrawer();
+        else if (this.fsm.isInterruptible()) this.stopAllOutput('escape_key');
+      }
+    });
+  }
+
+  private onStateChange(state: NovaState): void {
+    this.statusDotEl.className = 'status-dot';
+    if (state === 'LISTENING' || state === 'WAKE_TRIGGERED') {
+      this.statusDotEl.classList.add('listening');
+    } else if (state === 'THINKING' || state === 'EXECUTING') {
+      this.statusDotEl.classList.add('thinking');
+    } else if (state === 'AWAITING_CONFIRM') {
+      this.statusDotEl.classList.add('confirm');
+      this.hologram.setForm('confirm');
+      this.renderFormChip();
+    } else if (state === 'MUTED') {
+      this.statusDotEl.classList.add('muted');
+    }
+
+    const activeSpeech = state === 'SPEAKING' || state === 'LISTENING' || state === 'THINKING';
+    this.micBtn.classList.toggle('stop-active', state === 'SPEAKING' || state === 'THINKING');
+    this.micBtn.classList.toggle('active', state === 'LISTENING');
+    this.micBtn.innerHTML =
+      state === 'SPEAKING' || state === 'THINKING' ? ICONS.stop() : activeSpeech ? ICONS.mic() : ICONS.mic();
+
+    this.clap.syncArmedState();
+    this.updateTopPill();
+  }
+
+  private triggerWake(reason: string): void {
+    if (!this.fsm.isClapArmed() && reason.startsWith('double_clap')) return;
+    this.analyser.playCueTone('wake');
+    this.fsm.transition('WAKE_TRIGGERED', reason);
+    this.showTranscript('Listening…', false, false);
+    this.fsm.transition('LISTENING', 'mic_open');
+    const lang = this.translator.active ? this.translator.sourceLang : 'en-IN';
+    const ok = this.speech.startListening({ lang });
+    if (!ok) {
+      this.fsm.transition('IDLE_ARMED', 'stt_unavailable');
+    }
+  }
+
+  private stopAllOutput(reason: string): void {
+    this.activeAbort?.abort();
+    this.activeAbort = null;
+    this.speech.stopListening();
+    this.speech.stopSpeaking();
+    this.analyser.playCueTone('stop');
+    this.fsm.interrupt(reason);
+    this.showTranscript('Stopped.', false, true);
+  }
+
+  private handleGesture(event: GestureEvent): void {
+    switch (event.type) {
+      case 'orbit':
+        this.hologram.orbitBy(event.dx, event.dy);
+        break;
+      case 'zoom':
+        this.hologram.zoomBy(event.delta);
+        break;
+      case 'stop':
+        if (this.fsm.isInterruptible()) {
+          this.stopAllOutput('palm_stop_gesture');
+        }
+        break;
+      case 'swipe': {
+        const idx = HOLOGRAM_FORMS.indexOf(this.hologram.getForm());
+        const nextIdx =
+          event.direction === 'right'
+            ? (idx + 1) % HOLOGRAM_FORMS.length
+            : (idx - 1 + HOLOGRAM_FORMS.length) % HOLOGRAM_FORMS.length;
+        this.hologram.setForm(HOLOGRAM_FORMS[nextIdx]);
+        this.renderFormChip();
+        break;
+      }
+      case 'grab':
+        this.hologram.setGrabTarget(event.active, event.x, event.y);
+        break;
+      case 'wave':
+        if (this.fsm.isClapArmed()) {
+          this.triggerWake('hand_wave');
+        }
+        break;
+    }
+  }
+
+  private renderShell(): void {
+    this.hudRoot.innerHTML = `
+      <header class="top-pill" role="status">
+        <span class="pill-brand">
+          <span class="status-dot" id="nova-dot"></span>
+          NOVA
+        </span>
+        <span class="pill-sep"></span>
+        <span class="pill-clock" id="nova-clock">--:--</span>
+        <span class="pill-sep"></span>
+        <span class="pill-item" id="nova-wake">Standby</span>
+        <span class="pill-sep hide-sm"></span>
+        <span class="pill-badge" id="nova-brain">No Key</span>
+        <button class="pill-badge cam-live" id="nova-cam-chip" style="display:none" title="Kill camera gestures">
+          CAM ON ✕
+        </button>
+        <span class="pill-item hide-sm" id="nova-fps">-- FPS</span>
+      </header>
+
+      <button class="form-chip" id="nova-form-chip" title="Click to cycle AETHER-FLUX form">
+        ${ICONS.sparkles()}
+        <span id="nova-form-label">Aether Pearl</span>
+      </button>
+
+      <div class="bottom-zone">
+        <div class="transcript-bar empty" id="nova-transcript"></div>
+
+        <form class="quick-input-bar hidden" id="nova-input-form">
+          <input id="nova-input" type="text" placeholder="Ask NOVA anything in English, Tamil, or Tanglish…" autocomplete="off" />
+          <button class="dock-btn" type="submit" aria-label="Send message">${ICONS.send()}</button>
+        </form>
+
+        <nav class="dock" aria-label="NOVA Dock">
+          <button class="dock-btn primary" id="btn-mic" title="Voice / Stop">${ICONS.mic()}</button>
+          <button class="dock-btn" id="btn-vision" title="Camera Vision AI">${ICONS.camera()}</button>
+          <button class="dock-btn" id="btn-circle" title="Circle-to-Explain (Phase 3)">${ICONS.circle()}</button>
+          <button class="dock-btn" id="btn-translator" title="Real-Time Translator">${ICONS.translator()}</button>
+          <button class="dock-btn" id="btn-gestures" title="Hand Gestures">${ICONS.hand()}</button>
+          <button class="dock-btn" id="btn-keyboard" title="Type Message">${ICONS.keyboard()}</button>
+          <button class="dock-btn" id="btn-settings" title="Settings & Calibration">${ICONS.settings()}</button>
+        </nav>
+      </div>
+
+      <div class="drawer-backdrop" id="drawer-backdrop"></div>
+      <aside class="drawer" id="nova-drawer" aria-label="NOVA Side Drawer">
+        <div class="drawer-header">
+          <h2>NOVA Console</h2>
+          <button class="dock-btn" id="btn-close-drawer" aria-label="Close drawer">${ICONS.close()}</button>
+        </div>
+        <div class="drawer-tabs" role="tablist">
+          <button class="tab-btn" data-tab="chat">Chat</button>
+          <button class="tab-btn" data-tab="translator">Translator</button>
+          <button class="tab-btn" data-tab="vision">Vision</button>
+          <button class="tab-btn" data-tab="settings">Settings</button>
+        </div>
+        <div class="drawer-body" id="drawer-body"></div>
+      </aside>
+    `;
+
+    this.clockEl = this.hudRoot.querySelector('#nova-clock')!;
+    this.statusDotEl = this.hudRoot.querySelector('#nova-dot')!;
+    this.wakeStatusEl = this.hudRoot.querySelector('#nova-wake')!;
+    this.brainBadgeEl = this.hudRoot.querySelector('#nova-brain')!;
+    this.fpsEl = this.hudRoot.querySelector('#nova-fps')!;
+    this.camChipEl = this.hudRoot.querySelector('#nova-cam-chip')!;
+    this.formChipEl = this.hudRoot.querySelector('#nova-form-chip')!;
+    this.transcriptEl = this.hudRoot.querySelector('#nova-transcript')!;
+    this.quickInputBar = this.hudRoot.querySelector('#nova-input-form')!;
+    this.quickInputEl = this.hudRoot.querySelector('#nova-input')!;
+    this.micBtn = this.hudRoot.querySelector('#btn-mic')!;
+    this.translatorBtn = this.hudRoot.querySelector('#btn-translator')!;
+    this.gestureBtn = this.hudRoot.querySelector('#btn-gestures')!;
+    this.drawerBackdrop = this.hudRoot.querySelector('#drawer-backdrop')!;
+    this.drawerEl = this.hudRoot.querySelector('#nova-drawer')!;
+    this.drawerBodyEl = this.hudRoot.querySelector('#drawer-body')!;
+
+    this.bindHudEvents();
+  }
+
+  private bindHudEvents(): void {
+    this.micBtn.addEventListener('click', () => {
+      if (this.fsm.state === 'SPEAKING' || this.fsm.state === 'THINKING') {
+        this.stopAllOutput('stop_button');
+        return;
+      }
+      if (this.fsm.state === 'LISTENING') {
+        this.speech.stopListening();
+        this.fsm.transition('IDLE_ARMED', 'mic_toggle_off');
+        this.showTranscript('', false, false);
+        return;
+      }
+      this.triggerWake('mic_tap');
+    });
+
+    this.hudRoot.querySelector('#btn-vision')!.addEventListener('click', () => {
+      this.hologram.setForm('vision');
+      this.renderFormChip();
+      this.openDrawer('vision');
+    });
+
+    this.hudRoot.querySelector('#btn-circle')!.addEventListener('click', () => {
+      this.hologram.setForm('vision');
+      this.renderFormChip();
+      this.requestConfirmDemo({
+        action: 'open_circle_overlay_phase3',
+        params: { target: 'desktop_and_web_lasso' },
+        risk: 'LOW',
+        summary:
+          'Circle-to-Explain desktop lasso overlay lands in Phase 3 (companion-win). In Phase 1 you can capture or upload an image in Vision right now.',
+        onConfirm: () => this.openDrawer('vision'),
+      });
+    });
+
+    this.translatorBtn.addEventListener('click', () => {
+      this.translator.active = !this.translator.active;
+      this.translatorBtn.classList.toggle('active', this.translator.active);
+      this.hologram.setForm(this.translator.active ? 'translator' : 'ambient');
+      this.renderFormChip();
+      if (this.translator.active) {
+        this.openDrawer('translator');
+        this.showTranscript(
+          `Translator live: ${languageLabel(this.translator.sourceLang)} → ${languageLabel(this.translator.targetLang)}`,
+          false,
+          true,
+        );
+      } else {
+        this.showTranscript('Translator off.', false, true);
+      }
+    });
+
+    this.gestureBtn.addEventListener('click', () => {
+      if (this.gestures.isRunning) {
+        this.gestures.stop();
+        this.settings.gestureEnabled = false;
+        saveSettings(this.settings);
+      } else {
+        this.settings.gestureEnabled = true;
+        saveSettings(this.settings);
+        void this.gestures.start();
+      }
+    });
+
+    this.camChipEl.addEventListener('click', () => {
+      this.gestures.stop();
+      this.settings.gestureEnabled = false;
+      saveSettings(this.settings);
+    });
+
+    this.hudRoot.querySelector('#btn-keyboard')!.addEventListener('click', () => {
+      this.inputOpen = !this.inputOpen;
+      this.quickInputBar.classList.toggle('hidden', !this.inputOpen);
+      if (this.inputOpen) this.quickInputEl.focus();
+    });
+
+    this.hudRoot.querySelector('#btn-settings')!.addEventListener('click', () => {
+      this.openDrawer('settings');
+    });
+
+    this.hudRoot.querySelector('#btn-close-drawer')!.addEventListener('click', () => this.closeDrawer());
+    this.drawerBackdrop.addEventListener('click', () => this.closeDrawer());
+
+    this.formChipEl.addEventListener('click', () => {
+      const idx = HOLOGRAM_FORMS.indexOf(this.hologram.getForm());
+      this.hologram.setForm(HOLOGRAM_FORMS[(idx + 1) % HOLOGRAM_FORMS.length]);
+      this.renderFormChip();
+    });
+
+    this.quickInputBar.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const text = this.quickInputEl.value.trim();
+      if (!text) return;
+      this.quickInputEl.value = '';
+      void this.handleUserPrompt(text);
+    });
+
+    this.drawerEl.querySelectorAll<HTMLButtonElement>('.tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tab = btn.dataset.tab as DrawerTab;
+        this.activeDrawerTab = tab;
+        this.renderDrawer();
+      });
+    });
+  }
+
+  private requestConfirmDemo(envelope: Omit<ActionEnvelope, 'id'>): void {
+    this.activeConfirm = { ...envelope, id: String(Date.now()) };
+    this.analyser.playCueTone('confirm');
+    this.fsm.transition('AWAITING_CONFIRM', envelope.action);
+    this.openDrawer('chat');
+  }
+
+  private updateClock(): void {
+    const now = new Date();
+    this.clockEl.textContent = now.toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+  }
+
+  private updateTopPill(): void {
+    const st = this.fsm.state;
+    if (st === 'LISTENING' || st === 'WAKE_TRIGGERED') {
+      this.wakeStatusEl.textContent = 'Listening';
+    } else if (st === 'THINKING') {
+      this.wakeStatusEl.textContent = 'Thinking';
+    } else if (st === 'SPEAKING') {
+      this.wakeStatusEl.textContent = 'Speaking';
+    } else if (st === 'AWAITING_CONFIRM') {
+      this.wakeStatusEl.textContent = 'Confirm?';
+    } else if (this.gestures.isRunning) {
+      this.wakeStatusEl.textContent = this.gestureStatusText;
+    } else if (this.clap.isRunning) {
+      this.wakeStatusEl.textContent = this.clapStatusText;
+    } else {
+      this.wakeStatusEl.textContent = 'Standby';
+    }
+
+    if (this.activeBadge) {
+      const shortModel = this.activeBadge.model.split('/').pop() ?? this.activeBadge.model;
+      this.brainBadgeEl.textContent = `${this.activeBadge.provider.toUpperCase()} · ${shortModel.slice(0, 18)}`;
+      this.brainBadgeEl.classList.toggle('fallback', this.activeBadge.fallbackUsed);
+    } else if (this.settings.nvidiaApiKey.trim()) {
+      this.brainBadgeEl.textContent = `NIM · ${this.settings.nvidiaRouteMode}`;
+      this.brainBadgeEl.classList.remove('fallback');
+    } else if (this.settings.groqApiKey.trim()) {
+      this.brainBadgeEl.textContent = 'GROQ Ready';
+      this.brainBadgeEl.classList.remove('fallback');
+    } else if (this.settings.openRouterApiKey.trim()) {
+      this.brainBadgeEl.textContent = 'OR Ready';
+      this.brainBadgeEl.classList.remove('fallback');
+    } else {
+      this.brainBadgeEl.textContent = 'No Key';
+      this.brainBadgeEl.classList.remove('fallback');
+    }
+
+    this.fpsEl.textContent = `${this.telemetry.fps} FPS · ${this.telemetry.tier.toUpperCase()}`;
+  }
+
+  private renderFormChip(): void {
+    const form = this.hologram.getForm();
+    const labelEl = this.formChipEl.querySelector('#nova-form-label');
+    if (labelEl) labelEl.textContent = FORM_CONFIGS[form].label;
+  }
+
+  private showTranscript(text: string, isError = false, autoFade = true): void {
+    if (this.transcriptFadeTimer !== null) {
+      clearTimeout(this.transcriptFadeTimer);
+      this.transcriptFadeTimer = null;
+    }
+
+    if (!text) {
+      this.transcriptEl.classList.add('empty');
+      this.transcriptEl.textContent = '';
+      return;
+    }
+
+    this.transcriptEl.textContent = text;
+    this.transcriptEl.classList.remove('empty');
+    this.transcriptEl.classList.toggle('error', isError);
+
+    if (autoFade) {
+      this.transcriptFadeTimer = window.setTimeout(() => {
+        this.transcriptEl.classList.add('empty');
+      }, isError ? 9000 : 6500);
+    }
+  }
+
+  private openDrawer(tab?: DrawerTab): void {
+    if (tab) this.activeDrawerTab = tab;
+    this.drawerOpen = true;
+    this.drawerBackdrop.classList.add('open');
+    this.drawerEl.classList.add('open');
+    this.renderDrawer();
+  }
+
+  private closeDrawer(): void {
+    this.drawerOpen = false;
+    this.drawerBackdrop.classList.remove('open');
+    this.drawerEl.classList.remove('open');
+    this.stopVisionPreview();
+  }
+
+  private async handleUserPrompt(prompt: string, imageDataUrl?: string): Promise<void> {
+    this.speech.stopListening();
+    this.speech.stopSpeaking();
+    this.activeAbort?.abort();
+    const abort = new AbortController();
+    this.activeAbort = abort;
+
+    const translatorMode = this.translator.active;
+    const slot: ModelSlot = imageDataUrl
+      ? 'vision'
+      : inferFormFromPrompt(prompt) === 'coding'
+        ? 'coding'
+        : 'fast';
+
+    if (!translatorMode && !imageDataUrl) {
+      this.hologram.setForm(inferFormFromPrompt(prompt));
+      this.renderFormChip();
+    }
+
+    this.chatLog.push({ role: 'user', text: imageDataUrl ? `[Image] ${prompt}` : prompt });
+    this.fsm.transition('THINKING', 'llm_request');
+    this.showTranscript('Thinking…', false, false);
+
+    const systemPrompt = translatorMode
+      ? buildTranslatorSystemPrompt(
+          languageLabel(this.translator.sourceLang),
+          languageLabel(this.translator.targetLang),
+        )
+      : buildNovaSystemPrompt(this.settings.replyLanguage);
+
+    const userMessage: ChatMessage = imageDataUrl
+      ? {
+          role: 'user',
+          content: [
+            { type: 'text', text: prompt },
+            { type: 'image_url', image_url: { url: imageDataUrl } },
+          ],
+        }
+      : { role: 'user', content: prompt };
+
+    const contextMessages: ChatMessage[] = translatorMode
+      ? [{ role: 'system', content: systemPrompt }, userMessage]
+      : [{ role: 'system', content: systemPrompt }, ...this.history.slice(-8), userMessage];
+
+    let rawAccum = '';
+    let spokenRemainder = '';
+    let formLocked = false;
+    let firstSentenceSpoken = false;
+    const speakLang = translatorMode
+      ? this.translator.targetLang
+      : this.settings.replyLanguage === 'tanglish'
+        ? 'en-IN'
+        : 'en-IN';
+
+    try {
+      const result = await streamChatCompletion({
+        messages: contextMessages,
+        slot,
+        settings: this.settings,
+        breaker: this.breaker,
+        signal: abort.signal,
+        onBrainChange: (badge) => {
+          this.activeBadge = badge;
+          this.updateTopPill();
+        },
+        onToken: (delta) => {
+          rawAccum += delta;
+          if (!formLocked) {
+            const parsed = parseFormTags(rawAccum);
+            if (parsed.form) {
+              formLocked = true;
+              this.hologram.setForm(parsed.form);
+              this.renderFormChip();
+            }
+          }
+
+          const visible = stripIncompleteFormTag(rawAccum);
+          if (visible.trim()) {
+            this.showTranscript(visible.trim().slice(-240), false, false);
+          }
+
+          // Stream first completed sentence straight into TTS for low latency
+          spokenRemainder += delta;
+          const cleanSpoken = stripIncompleteFormTag(spokenRemainder);
+          if (cleanSpoken.length >= 16) {
+            const { sentences, remainder } = extractCompletedSentences(cleanSpoken);
+            if (sentences.length > 0) {
+              if (!firstSentenceSpoken) {
+                firstSentenceSpoken = true;
+                this.fsm.transition('SPEAKING', 'tts_first_sentence');
+              }
+              for (const s of sentences) {
+                this.speech.speakQueue(s, speakLang);
+              }
+              spokenRemainder = remainder;
+            }
+          }
+        },
+      });
+
+      const finalParsed = parseFormTags(result.fullText);
+      const reply = finalParsed.cleanText.trim();
+
+      const tail = stripIncompleteFormTag(spokenRemainder).trim();
+      if (tail) {
+        this.fsm.transition('SPEAKING', 'tts_tail');
+        this.speech.speakQueue(tail, speakLang);
+      } else if (!firstSentenceSpoken) {
+        this.fsm.transition('IDLE_ARMED', 'no_tts_output');
+      }
+
+      if (reply) {
+        this.chatLog.push({ role: 'assistant', text: reply });
+        this.showTranscript(reply.slice(0, 260), false, true);
+        if (translatorMode) {
+          this.translator.addEntry(prompt, reply);
+        } else {
+          this.history.push(userMessage, { role: 'assistant', content: reply });
+          if (this.history.length > 16) this.history.splice(0, this.history.length - 16);
+        }
+      }
+
+      if (this.drawerOpen && (this.activeDrawerTab === 'chat' || this.activeDrawerTab === 'translator')) {
+        this.renderDrawer();
+      }
+    } catch (err) {
+      if (abort.signal.aborted) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.chatLog.push({ role: 'error', text: msg });
+      this.showTranscript(msg, true, true);
+      this.fsm.transition('IDLE_ARMED', 'llm_error');
+      if (this.drawerOpen && this.activeDrawerTab === 'chat') {
+        this.renderDrawer();
+      }
+    } finally {
+      if (this.activeAbort === abort) this.activeAbort = null;
+    }
+  }
+
+  private renderDrawer(): void {
+    this.drawerEl.querySelectorAll<HTMLButtonElement>('.tab-btn').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.tab === this.activeDrawerTab);
+    });
+
+    if (this.activeDrawerTab === 'chat') this.renderChatTab();
+    else if (this.activeDrawerTab === 'translator') this.renderTranslatorTab();
+    else if (this.activeDrawerTab === 'vision') this.renderVisionTab();
+    else this.renderSettingsTab();
+  }
+
+  private renderChatTab(): void {
+    const confirmHtml = this.activeConfirm
+      ? `
+        <div class="card confirm-card">
+          <div class="card-title">${ICONS.shield()} Action Confirmation (${this.activeConfirm.risk})</div>
+          <div class="muted-note" style="color:var(--text)">${escapeHtml(this.activeConfirm.summary)}</div>
+          <div class="row">
+            <button class="btn amber" id="confirm-yes">Confirm</button>
+            <button class="btn danger" id="confirm-no">Cancel</button>
+          </div>
+        </div>
+      `
+      : '';
+
+    const logHtml =
+      this.chatLog.length === 0
+        ? `<div class="muted-note">No messages yet. Tap the mic, press the keyboard icon, or configure your NVIDIA NIM key in Settings.</div>`
+        : this.chatLog
+            .map((m) => `<div class="chat-msg ${m.role}">${escapeHtml(m.text)}</div>`)
+            .join('');
+
+    this.drawerBodyEl.innerHTML = `
+      ${confirmHtml}
+      <div class="card" style="flex:1;gap:8px">${logHtml}</div>
+      <form id="drawer-chat-form" class="row" style="flex-wrap:nowrap">
+        <input id="drawer-chat-input" type="text" placeholder="Message NOVA…" style="flex:1;padding:9px 12px;border-radius:10px;border:1px solid rgba(255,255,255,0.14);background:rgba(3,6,12,0.75);color:var(--text)" />
+        <button class="btn primary" type="submit">${ICONS.send()}</button>
+      </form>
+    `;
+
+    this.drawerBodyEl.querySelector('#confirm-yes')?.addEventListener('click', async () => {
+      const act = this.activeConfirm;
+      this.activeConfirm = null;
+      this.fsm.transition('EXECUTING', 'user_confirmed');
+      await act?.onConfirm();
+      this.fsm.transition('IDLE_ARMED', 'action_done');
+      this.hologram.setForm('ambient');
+      this.renderFormChip();
+      this.renderDrawer();
+    });
+
+    this.drawerBodyEl.querySelector('#confirm-no')?.addEventListener('click', () => {
+      this.activeConfirm?.onCancel?.();
+      this.activeConfirm = null;
+      this.fsm.transition('IDLE_ARMED', 'user_cancelled');
+      this.hologram.setForm('ambient');
+      this.renderFormChip();
+      this.renderDrawer();
+    });
+
+    this.drawerBodyEl.querySelector('#drawer-chat-form')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const input = this.drawerBodyEl.querySelector<HTMLInputElement>('#drawer-chat-input')!;
+      const text = input.value.trim();
+      if (!text) return;
+      input.value = '';
+      void this.handleUserPrompt(text);
+    });
+  }
+
+  private renderTranslatorTab(): void {
+    const options = (selected: string) =>
+      TRANSLATOR_LANGUAGES.map(
+        (l) => `<option value="${l.code}" ${l.code === selected ? 'selected' : ''}>${l.label}</option>`,
+      ).join('');
+
+    const entriesHtml =
+      this.translator.entries.length === 0
+        ? `<div class="muted-note">Turn Translator ON and speak or type below to translate live with twin-wave hologram visuals.</div>`
+        : this.translator.entries
+            .map(
+              (en) => `
+              <div class="card">
+                <div class="muted-note">${escapeHtml(languageLabel(en.sourceLang))} → ${escapeHtml(languageLabel(en.targetLang))}</div>
+                <div style="font-size:12.5px;color:var(--text-dim)">${escapeHtml(en.sourceText)}</div>
+                <div style="font-size:14px;color:var(--cyan);font-weight:600">${escapeHtml(en.translatedText)}</div>
+              </div>
+            `,
+            )
+            .join('');
+
+    this.drawerBodyEl.innerHTML = `
+      <div class="card">
+        <div class="row-between">
+          <span class="card-title">Real-Time Translator</span>
+          <button class="btn ${this.translator.active ? 'primary' : ''}" id="tr-toggle">
+            ${this.translator.active ? 'Active' : 'Enable'}
+          </button>
+        </div>
+        <div class="row" style="flex-wrap:nowrap">
+          <label class="field" style="flex:1">From
+            <select id="tr-src">${options(this.translator.sourceLang)}</select>
+          </label>
+          <label class="field" style="flex:1">To
+            <select id="tr-dst">${options(this.translator.targetLang)}</select>
+          </label>
+        </div>
+        <form id="tr-form" class="row" style="flex-wrap:nowrap">
+          <input id="tr-input" type="text" placeholder="Type phrase to translate…" style="flex:1;padding:8px 10px;border-radius:10px;border:1px solid rgba(255,255,255,0.14);background:rgba(3,6,12,0.75);color:var(--text)" />
+          <button class="btn primary" type="submit">Translate</button>
+        </form>
+      </div>
+      ${entriesHtml}
+    `;
+
+    this.drawerBodyEl.querySelector('#tr-toggle')?.addEventListener('click', () => {
+      this.translator.active = !this.translator.active;
+      this.translatorBtn.classList.toggle('active', this.translator.active);
+      this.hologram.setForm(this.translator.active ? 'translator' : 'ambient');
+      this.renderFormChip();
+      this.renderDrawer();
+    });
+
+    this.drawerBodyEl.querySelector<HTMLSelectElement>('#tr-src')?.addEventListener('change', (e) => {
+      this.translator.sourceLang = (e.target as HTMLSelectElement).value;
+      this.settings.translatorSourceLang = this.translator.sourceLang;
+      saveSettings(this.settings);
+    });
+
+    this.drawerBodyEl.querySelector<HTMLSelectElement>('#tr-dst')?.addEventListener('change', (e) => {
+      this.translator.targetLang = (e.target as HTMLSelectElement).value;
+      this.settings.translatorTargetLang = this.translator.targetLang;
+      saveSettings(this.settings);
+    });
+
+    this.drawerBodyEl.querySelector('#tr-form')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const input = this.drawerBodyEl.querySelector<HTMLInputElement>('#tr-input')!;
+      const txt = input.value.trim();
+      if (!txt) return;
+      input.value = '';
+      if (!this.translator.active) {
+        this.translator.active = true;
+        this.translatorBtn.classList.add('active');
+        this.hologram.setForm('translator');
+        this.renderFormChip();
+      }
+      void this.handleUserPrompt(txt);
+    });
+  }
+
+  private renderVisionTab(): void {
+    this.drawerBodyEl.innerHTML = `
+      <div class="card">
+        <div class="card-title">Camera Vision AI</div>
+        <div class="muted-note">Capture a frame or upload an image. It is compressed locally and sent only to your configured Vision model (${escapeHtml(this.settings.nvidiaModels.vision)}).</div>
+        <video class="vision-video" id="vision-video" autoplay muted playsinline style="display:${this.visionStream ? 'block' : 'none'}"></video>
+        ${this.visionPreviewUrl ? `<img src="${this.visionPreviewUrl}" alt="Vision capture preview" style="width:100%;border-radius:12px;max-height:220px;object-fit:contain;background:#000" />` : ''}
+        <div class="row">
+          <button class="btn" id="btn-cam-start">${this.visionStream ? 'Stop Camera' : 'Open Camera'}</button>
+          <button class="btn primary" id="btn-cam-capture" ${this.visionStream ? '' : 'disabled'}>Capture Frame</button>
+          <label class="btn" style="cursor:pointer">Upload Image
+            <input id="vision-file" type="file" accept="image/*" style="display:none" />
+          </label>
+        </div>
+        <label class="field">Question about image
+          <input id="vision-prompt" type="text" value="Explain clearly what is in this image." />
+        </label>
+        <button class="btn primary" id="btn-vision-ask" ${this.visionPreviewUrl ? '' : 'disabled'}>Ask Vision Model</button>
+      </div>
+    `;
+
+    const videoEl = this.drawerBodyEl.querySelector<HTMLVideoElement>('#vision-video');
+    if (videoEl && this.visionStream) {
+      videoEl.srcObject = this.visionStream;
+    }
+
+    this.drawerBodyEl.querySelector('#btn-cam-start')?.addEventListener('click', async () => {
+      if (this.visionStream) {
+        this.stopVisionPreview();
+        this.renderDrawer();
+        return;
+      }
+      try {
+        this.visionStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 480 } },
+          audio: false,
+        });
+        this.renderDrawer();
+      } catch (err) {
+        this.showTranscript(`Camera error: ${err instanceof Error ? err.message : String(err)}`, true, true);
+      }
+    });
+
+    this.drawerBodyEl.querySelector('#btn-cam-capture')?.addEventListener('click', () => {
+      if (!videoEl || videoEl.readyState < 2) return;
+      const c = document.createElement('canvas');
+      const maxW = 768;
+      const scale = Math.min(1, maxW / Math.max(1, videoEl.videoWidth));
+      c.width = Math.round(videoEl.videoWidth * scale);
+      c.height = Math.round(videoEl.videoHeight * scale);
+      c.getContext('2d')?.drawImage(videoEl, 0, 0, c.width, c.height);
+      this.visionPreviewUrl = c.toDataURL('image/jpeg', 0.8);
+      this.stopVisionPreview();
+      this.renderDrawer();
+    });
+
+    this.drawerBodyEl.querySelector<HTMLInputElement>('#vision-file')?.addEventListener('change', (e) => {
+      const file = (e.target as HTMLInputElement).files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        this.visionPreviewUrl = String(reader.result);
+        this.renderDrawer();
+      };
+      reader.readAsDataURL(file);
+    });
+
+    this.drawerBodyEl.querySelector('#btn-vision-ask')?.addEventListener('click', () => {
+      if (!this.visionPreviewUrl) return;
+      const prompt =
+        this.drawerBodyEl.querySelector<HTMLInputElement>('#vision-prompt')?.value.trim() ||
+        'Explain what you see.';
+      this.activeDrawerTab = 'chat';
+      this.renderDrawer();
+      void this.handleUserPrompt(prompt, this.visionPreviewUrl);
+    });
+  }
+
+  private stopVisionPreview(): void {
+    this.visionStream?.getTracks().forEach((t) => t.stop());
+    this.visionStream = null;
+  }
+
+  private renderSettingsTab(): void {
+    const nimModels = this.fetchedModels.nvidia ?? [];
+    const modelDatalist = nimModels.map((m) => `<option value="${escapeHtml(m.id)}"></option>`).join('');
+    const voices = this.speech.listVoices();
+    const voiceOpts = [
+      `<option value="">Auto (Best Natural)</option>`,
+      ...voices.map(
+        (v) =>
+          `<option value="${escapeHtml(v.name)}" ${v.name === this.settings.voiceName ? 'selected' : ''}>${escapeHtml(v.name)} (${v.lang})</option>`,
+      ),
+    ].join('');
+
+    const formsHtml = HOLOGRAM_FORMS.map(
+      (f) => `<button class="form-pill ${this.hologram.getForm() === f ? 'active' : ''}" data-form="${f}">${FORM_CONFIGS[f].label}</button>`,
+    ).join('');
+
+    this.drawerBodyEl.innerHTML = `
+      <datalist id="nim-models-list">${modelDatalist}</datalist>
+
+      <div class="card">
+        <div class="row-between">
+          <span class="card-title">Primary Brain — NVIDIA NIM</span>
+          <span class="muted-note">${escapeHtml(redactKeyStatus(this.settings.nvidiaApiKey))}</span>
+        </div>
+        <label class="field">NVIDIA NIM API Key (stored locally only)
+          <input id="cfg-nv-key" type="password" value="${escapeHtml(this.settings.nvidiaApiKey)}" placeholder="nvapi-..." />
+        </label>
+        <label class="field">CORS Route Mode
+          <select id="cfg-route-mode">
+            <option value="companion" ${this.settings.nvidiaRouteMode === 'companion' ? 'selected' : ''}>Laptop Companion Proxy (127.0.0.1:8765 — Phase 2)</option>
+            <option value="relay" ${this.settings.nvidiaRouteMode === 'relay' ? 'selected' : ''}>Cloudflare Worker Relay URL (Mobile PWA — Phase 6)</option>
+            <option value="direct" ${this.settings.nvidiaRouteMode === 'direct' ? 'selected' : ''}>Direct Browser Endpoint (may hit CORS)</option>
+          </select>
+        </label>
+        <label class="field">Companion Proxy URL
+          <input id="cfg-proxy-url" type="url" value="${escapeHtml(this.settings.companionProxyUrl)}" />
+        </label>
+        <label class="field">Relay Worker URL (Optional)
+          <input id="cfg-relay-url" type="url" value="${escapeHtml(this.settings.relayWorkerUrl)}" placeholder="https://nova-relay.yourname.workers.dev" />
+        </label>
+        <div class="muted-note">Active endpoint: <code>${escapeHtml(resolveNvidiaBaseUrl(this.settings))}</code></div>
+        <div class="row">
+          <button class="btn primary" id="btn-fetch-models">Fetch Available Models</button>
+          <span class="muted-note" id="models-status">${escapeHtml(this.modelFetchStatus)}</span>
+        </div>
+        <label class="field">Fast Voice / Chat Model
+          <input id="cfg-nv-fast" list="nim-models-list" value="${escapeHtml(this.settings.nvidiaModels.fast)}" />
+        </label>
+        <label class="field">Deep Coding / Reasoning Model
+          <input id="cfg-nv-coding" list="nim-models-list" value="${escapeHtml(this.settings.nvidiaModels.coding)}" />
+        </label>
+        <label class="field">Vision Model (VLM)
+          <input id="cfg-nv-vision" list="nim-models-list" value="${escapeHtml(this.settings.nvidiaModels.vision)}" />
+        </label>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Circuit-Breaker Free Fallbacks</div>
+        <label class="field">Backup 1 — Groq API Key (${escapeHtml(redactKeyStatus(this.settings.groqApiKey))})
+          <input id="cfg-groq-key" type="password" value="${escapeHtml(this.settings.groqApiKey)}" placeholder="gsk_..." />
+        </label>
+        <label class="field">Groq Model
+          <input id="cfg-groq-model" value="${escapeHtml(this.settings.groqModel)}" />
+        </label>
+        <label class="field">Backup 2 — OpenRouter API Key (${escapeHtml(redactKeyStatus(this.settings.openRouterApiKey))})
+          <input id="cfg-or-key" type="password" value="${escapeHtml(this.settings.openRouterApiKey)}" placeholder="sk-or-..." />
+        </label>
+        <label class="field">OpenRouter Free Model
+          <input id="cfg-or-model" value="${escapeHtml(this.settings.openRouterModel)}" />
+        </label>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Clap-to-Wake & Room Calibration</div>
+        <div class="toggle-line">
+          <span>Double-Clap Wake (AudioWorklet DSP)</span>
+          <input id="cfg-clap-enabled" type="checkbox" ${this.clap.isRunning ? 'checked' : ''} />
+        </div>
+        <div class="meter-track"><div class="meter-fill" id="clap-meter-fill"></div></div>
+        <div class="row-between muted-note">
+          <span>SNR: <strong>${this.settings.clapSnrThreshold}×</strong></span>
+          <span>Floor: <strong>${this.settings.clapAmbientFloor}</strong></span>
+          <span>ZCR: <strong>${this.settings.clapZcrThreshold}</strong></span>
+        </div>
+        <div class="row">
+          <button class="btn" id="btn-calibrate">Run 5s Room Calibration</button>
+          <span class="muted-note" id="calib-status">${escapeHtml(this.calibrationStatus || (this.calibrationPct > 0 ? `${this.calibrationPct}%` : ''))}</span>
+        </div>
+        <div class="toggle-line">
+          <span>Voice Wake ("Hey Nova")</span>
+          <input id="cfg-voice-wake" type="checkbox" ${this.settings.voiceWakeEnabled ? 'checked' : ''} />
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Voice, Language & Hologram</div>
+        <label class="field">Reply Style
+          <select id="cfg-lang">
+            <option value="english" ${this.settings.replyLanguage === 'english' ? 'selected' : ''}>Simple English (understands Tanglish/Tamil)</option>
+            <option value="tanglish" ${this.settings.replyLanguage === 'tanglish' ? 'selected' : ''}>Natural Tanglish</option>
+          </select>
+        </label>
+        <label class="field">Browser Voice (Phase 2 upgrades to Edge-TTS Neural)
+          <select id="cfg-voice">${voiceOpts}</select>
+        </label>
+        <label class="field">Quality Tier
+          <select id="cfg-quality">
+            <option value="auto" ${this.settings.qualityTier === 'auto' ? 'selected' : ''}>Auto (scales down below 40 FPS)</option>
+            <option value="high" ${this.settings.qualityTier === 'high' ? 'selected' : ''}>High (1,200 particles)</option>
+            <option value="balanced" ${this.settings.qualityTier === 'balanced' ? 'selected' : ''}>Balanced (850 particles)</option>
+            <option value="low" ${this.settings.qualityTier === 'low' ? 'selected' : ''}>Low / Battery Saver (600 particles)</option>
+          </select>
+        </label>
+        <div class="form-grid">${formsHtml}</div>
+      </div>
+
+      <div class="row">
+        <button class="btn primary" id="btn-save-settings" style="flex:1">Save Settings</button>
+      </div>
+    `;
+
+    this.drawerBodyEl.querySelectorAll<HTMLButtonElement>('[data-form]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const f = btn.dataset.form as HologramForm;
+        this.hologram.setForm(f);
+        this.renderFormChip();
+        this.renderDrawer();
+      });
+    });
+
+    const readInputs = () => {
+      this.settings.nvidiaApiKey = this.val('#cfg-nv-key');
+      this.settings.nvidiaRouteMode = this.val('#cfg-route-mode') as NovaSettings['nvidiaRouteMode'];
+      this.settings.companionProxyUrl = this.val('#cfg-proxy-url');
+      this.settings.relayWorkerUrl = this.val('#cfg-relay-url');
+      this.settings.nvidiaModels.fast = this.val('#cfg-nv-fast');
+      this.settings.nvidiaModels.coding = this.val('#cfg-nv-coding');
+      this.settings.nvidiaModels.vision = this.val('#cfg-nv-vision');
+      this.settings.groqApiKey = this.val('#cfg-groq-key');
+      this.settings.groqModel = this.val('#cfg-groq-model');
+      this.settings.openRouterApiKey = this.val('#cfg-or-key');
+      this.settings.openRouterModel = this.val('#cfg-or-model');
+      this.settings.replyLanguage = this.val('#cfg-lang') as NovaSettings['replyLanguage'];
+      this.settings.voiceName = this.val('#cfg-voice');
+      this.settings.qualityTier = this.val('#cfg-quality') as NovaSettings['qualityTier'];
+    };
+
+    this.drawerBodyEl.querySelector('#btn-save-settings')?.addEventListener('click', () => {
+      readInputs();
+      saveSettings(this.settings);
+      this.speech.setVoiceConfig(this.settings.voiceName, this.settings.speechRate);
+      this.hologram.setQualityTier(this.settings.qualityTier);
+      this.updateTopPill();
+      this.showTranscript('Settings saved locally.', false, true);
+      this.renderDrawer();
+    });
+
+    this.drawerBodyEl.querySelector('#btn-fetch-models')?.addEventListener('click', async () => {
+      readInputs();
+      saveSettings(this.settings);
+      this.modelFetchStatus = 'Fetching…';
+      this.renderDrawer();
+      try {
+        const list = await fetchAvailableModels('nvidia', this.settings);
+        this.fetchedModels.nvidia = list;
+        this.modelFetchStatus = `Loaded ${list.length} models`;
+      } catch (err) {
+        this.modelFetchStatus = err instanceof Error ? err.message : 'Fetch failed';
+      }
+      this.renderDrawer();
+    });
+
+    this.drawerBodyEl.querySelector<HTMLInputElement>('#cfg-clap-enabled')?.addEventListener('change', async (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      this.settings.clapEnabled = checked;
+      saveSettings(this.settings);
+      if (checked) {
+        await this.clap.start({
+          snrThreshold: this.settings.clapSnrThreshold,
+          ambientFloor: this.settings.clapAmbientFloor,
+          minZcr: this.settings.clapZcrThreshold,
+        });
+      } else {
+        this.clap.stop();
+      }
+      this.renderDrawer();
+    });
+
+    this.drawerBodyEl.querySelector('#btn-calibrate')?.addEventListener('click', async () => {
+      if (!this.clap.isRunning) {
+        this.calibrationStatus = 'Enable Double-Clap Wake first.';
+        this.renderDrawer();
+        return;
+      }
+      this.calibrationStatus = 'Stay quiet for 5 seconds…';
+      this.renderDrawer();
+      try {
+        const res = await this.clap.runCalibration(5000, (ratio) => {
+          const el = this.drawerBodyEl.querySelector('#calib-status');
+          if (el) el.textContent = `Calibrating… ${Math.round(ratio * 100)}%`;
+        });
+        this.settings.clapAmbientFloor = res.ambientFloor;
+        this.settings.clapSnrThreshold = res.recommendedSnr;
+        saveSettings(this.settings);
+        this.clap.configure({
+          snrThreshold: res.recommendedSnr,
+          ambientFloor: res.ambientFloor,
+          minZcr: this.settings.clapZcrThreshold,
+        });
+        this.calibrationStatus = `Calibrated! Floor=${res.ambientFloor}, SNR=${res.recommendedSnr}×`;
+      } catch (err) {
+        this.calibrationStatus = err instanceof Error ? err.message : 'Calibration failed';
+      }
+      this.renderDrawer();
+    });
+
+    this.drawerBodyEl.querySelector<HTMLInputElement>('#cfg-voice-wake')?.addEventListener('change', (e) => {
+      const checked = (e.target as HTMLInputElement).checked;
+      this.settings.voiceWakeEnabled = checked;
+      saveSettings(this.settings);
+      if (checked) {
+        this.speech.startListening({ lang: 'en-IN', wakePhraseOnly: true });
+      } else if (this.fsm.state === 'IDLE_ARMED') {
+        this.speech.stopListening();
+      }
+    });
+  }
+
+  private val(selector: string): string {
+    return (
+      this.drawerBodyEl.querySelector<HTMLInputElement | HTMLSelectElement>(selector)?.value ?? ''
+    );
+  }
+}
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
