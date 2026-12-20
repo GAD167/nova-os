@@ -54,6 +54,8 @@ export const DEFAULT_SETTINGS: NovaSettings = {
 
   firstByteTimeoutMs: 25_000,
   voiceSilenceMs: 850,
+  visionProvider: 'auto',
+  visionModel: '',
 
   replyLanguage: 'english',
   translatorSourceLang: 'ta-IN',
@@ -165,6 +167,14 @@ export function loadSettings(): NovaSettings {
         typeof parsed.voiceSilenceMs === 'number' && Number.isFinite(parsed.voiceSilenceMs)
           ? Math.max(400, Math.min(2_500, Math.round(parsed.voiceSilenceMs)))
           : DEFAULT_SETTINGS.voiceSilenceMs,
+      visionProvider:
+        parsed.visionProvider === 'freeai' ||
+        parsed.visionProvider === 'groq' ||
+        parsed.visionProvider === 'openrouter' ||
+        parsed.visionProvider === 'nvidia'
+          ? parsed.visionProvider
+          : 'auto',
+      visionModel: typeof parsed.visionModel === 'string' ? parsed.visionModel.trim() : '',
     };
   } catch {
     return structuredClone(DEFAULT_SETTINGS);

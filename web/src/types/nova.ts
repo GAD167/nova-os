@@ -75,6 +75,8 @@ export interface NovaSettings {
 
   firstByteTimeoutMs: number;
   voiceSilenceMs: number;
+  visionProvider: 'auto' | ProviderId;
+  visionModel: string;
 
   replyLanguage: ReplyLanguage;
   translatorTargetLang: string;

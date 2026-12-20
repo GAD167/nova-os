@@ -65,9 +65,23 @@ import {
 } from '../skills/skillPanel';
 import { analyzeLocalZip } from '../skills/skillAnalyzer';
 import { compareSkillWithRegistry } from '../skills/skillRegistry';
+import {
+  createCodeStudioState,
+  renderCodeStudioPanel,
+} from '../coder/codeStudio';
+import {
+  captureDisplayFrame,
+  openCircleLassoOverlay,
+} from '../vision/circleLasso';
+import {
+  buildVisionPayload,
+  compressBlobOrFile,
+  compressImageSource,
+} from '../vision/imageCompressor';
+import { matchVisionVoiceTrigger } from '../vision/visionTriggers';
 import { ICONS } from './icons';
 
-type DrawerTab = 'chat' | 'workbench' | 'skills' | 'translator' | 'vision' | 'debug' | 'settings';
+type DrawerTab = 'chat' | 'code' | 'workbench' | 'skills' | 'translator' | 'vision' | 'debug' | 'settings';
 
 interface LatencyTrace {
   id: number;
@@ -131,6 +145,10 @@ export class NovaApp {
   private traceCounter = 0;
   private activeTrace: LatencyTrace | null = null;
   private readonly skillState = createSkillPanelState();
+  private readonly codeState = createCodeStudioState();
+  private visionFacingMode: 'environment' | 'user' = 'environment';
+  private visionMeta = '';
+  private visionSlotFetchStatus = '';
   private fetchedModels: Partial<Record<ProviderId, ModelInfo[]>> = {};
   private calibrationStatus = '';
   private calibrationPct = 0;
@@ -503,6 +521,7 @@ export class NovaApp {
         </div>
         <div class="drawer-tabs" role="tablist">
           <button class="tab-btn" data-tab="chat">Chat</button>
+          <button class="tab-btn" data-tab="code">Code</button>
           <button class="tab-btn" data-tab="workbench">3D Lab</button>
           <button class="tab-btn" data-tab="skills">Skills</button>
           <button class="tab-btn" data-tab="translator">Translator</button>
@@ -612,16 +631,28 @@ export class NovaApp {
     });
 
     this.hudRoot.querySelector('#btn-circle')!.addEventListener('click', () => {
-      this.hologram.setForm('vision');
-      this.renderFormChip();
-      this.requestConfirmDemo({
-        action: 'open_circle_overlay_phase3',
-        params: { target: 'desktop_and_web_lasso' },
-        risk: 'LOW',
-        summary:
-          'Circle-to-Explain desktop lasso overlay lands in Phase 3 (companion-win). In Phase 1 you can capture or upload an image in Vision right now.',
-        onConfirm: () => this.openDrawer('vision'),
-      });
+      void this.triggerCircleToExplain();
+    });
+
+    // Ctrl+V clipboard screenshot paste -> immediate HTML5 Circle-to-Explain lasso
+    window.addEventListener('paste', async (e) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (let i = 0; i < items.length; i++) {
+        const item = items[i];
+        if (item.type.startsWith('image/')) {
+          const blob = item.getAsFile();
+          if (!blob) continue;
+          e.preventDefault();
+          try {
+            const compressed = await compressBlobOrFile(blob, { maxEdge: 1400, quality: 0.9 });
+            await this.runLassoOnDataUrl(compressed.dataUrl);
+          } catch (err) {
+            this.showTranscript(err instanceof Error ? err.message : 'Paste failed', true, true);
+          }
+          break;
+        }
+      }
     });
 
     this.translatorBtn.addEventListener('click', () => {
@@ -879,6 +910,28 @@ export class NovaApp {
 
     const translatorMode = this.translator.active;
 
+    // 0. Sprint 2 voice triggers: Circle-to-Explain, Camera Vision, Git Diff, Story Mode
+    if (!translatorMode && !imageDataUrl) {
+      const visionIntent = matchVisionVoiceTrigger(prompt);
+      if (visionIntent === 'circle') {
+        void this.triggerCircleToExplain();
+        return;
+      }
+      if (visionIntent === 'camera_snap') {
+        void this.quickCameraSnapAndAsk(prompt);
+        return;
+      }
+      if (visionIntent === 'git_diff') {
+        this.openDrawer('code');
+        this.drawerBodyEl.querySelector<HTMLButtonElement>('#cs-git-diff')?.click();
+        return;
+      }
+      if (visionIntent === 'story_mode') {
+        this.codeState.storyMode = true;
+        this.showTranscript('Story Mode enabled — explaining simply.', false, true);
+      }
+    }
+
     // 1. Instant Local Fast-Path (<100ms, zero API call) for short greetings & reflexes
     if (!translatorMode && !imageDataUrl) {
       const hit = matchLocalFastPath(prompt);
@@ -951,13 +1004,7 @@ export class NovaApp {
       : buildNovaSystemPrompt(this.settings.replyLanguage, isCasual);
 
     const userMessage: ChatMessage = imageDataUrl
-      ? {
-          role: 'user',
-          content: [
-            { type: 'text', text: prompt },
-            { type: 'image_url', image_url: { url: imageDataUrl } },
-          ],
-        }
+      ? buildVisionPayload(prompt, imageDataUrl)
       : { role: 'user', content: prompt };
 
     const historyLimit = isCasual ? 4 : 8;
@@ -1076,7 +1123,51 @@ export class NovaApp {
     });
 
     if (this.activeDrawerTab === 'chat') this.renderChatTab();
-    else if (this.activeDrawerTab === 'workbench') {
+    else if (this.activeDrawerTab === 'code') {
+      renderCodeStudioPanel(
+        this.drawerBodyEl,
+        this.codeState,
+        {
+          companionUrl: 'http://127.0.0.1:8765',
+          onRunFixPrompt: async (fixPrompt) => {
+            this.hologram.setForm('coding');
+            this.renderFormChip();
+            const res = await streamChatCompletion({
+              messages: [
+                {
+                  role: 'system',
+                  content:
+                    'You are NOVA Code & Writing Fixer. Spot bugs or grammar mistakes clearly, avoid emojis, and return the full fixed version inside a single fenced code block.',
+                },
+                { role: 'user', content: fixPrompt },
+              ],
+              slot: 'coding',
+              settings: this.settings,
+              breaker: this.breaker,
+              onBrainChange: (badge) => {
+                this.activeBadge = badge;
+                this.updateTopPill();
+              },
+              onToken: () => {},
+            });
+            return res.fullText;
+          },
+          onRequestConfirm: (summary, onConfirm) => {
+            this.requestConfirmDemo({
+              action: 'apply_code_fix_with_bak',
+              params: { filename: this.codeState.filename },
+              risk: 'MEDIUM',
+              summary,
+              onConfirm,
+            });
+          },
+          onNotify: (msg, isError) => this.showTranscript(msg, Boolean(isError), true),
+        },
+        () => {
+          if (this.drawerOpen && this.activeDrawerTab === 'code') this.renderDrawer();
+        },
+      );
+    } else if (this.activeDrawerTab === 'workbench') {
       if (!this.workbenchActive) this.setWorkbenchMode(true);
       const wb = this.ensureWorkbench();
       renderWorkbenchPanel(
@@ -1314,24 +1405,129 @@ export class NovaApp {
     });
   }
 
+  private async runLassoOnDataUrl(sourceDataUrl: string): Promise<void> {
+    this.hologram.setForm('vision');
+    this.renderFormChip();
+    const cropped = await openCircleLassoOverlay(sourceDataUrl);
+    if (!cropped) {
+      this.showTranscript('Circle-to-Explain cancelled.', false, true);
+      return;
+    }
+    this.visionPreviewUrl = cropped.dataUrl;
+    this.visionMeta = `${cropped.width}×${cropped.height}px · ${(cropped.approxBytes / 1024).toFixed(1)} KB`;
+    this.activeDrawerTab = 'chat';
+    this.openDrawer('chat');
+    void this.handleUserPrompt(
+      'Explain clearly what is inside this circled screen area. If it shows code, an error, or written text, point out the mistake and suggest a fix.',
+      cropped.dataUrl,
+    );
+  }
+
+  private async triggerCircleToExplain(): Promise<void> {
+    this.hologram.setForm('vision');
+    this.renderFormChip();
+    // 1. Try Windows Desktop companion global overlay first (Ctrl+Shift+N / mss + tkinter)
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 1200);
+      const health = await fetch('http://127.0.0.1:8765/health', { signal: controller.signal });
+      clearTimeout(timer);
+      if (health.ok) {
+        this.showTranscript('Opening desktop Circle-to-Explain overlay (Esc cancels)…', false, false);
+        const capRes = await fetch('http://127.0.0.1:8765/vision/circle-capture', { method: 'POST' });
+        if (capRes.ok) {
+          const data = (await capRes.json()) as { cancelled?: boolean; data_url?: string; width?: number; height?: number; bytes?: number };
+          if (data.cancelled || !data.data_url) {
+            this.showTranscript('Desktop lasso cancelled.', false, true);
+            return;
+          }
+          this.visionPreviewUrl = data.data_url;
+          this.visionMeta = `${data.width ?? 0}×${data.height ?? 0}px · ${((data.bytes ?? 0) / 1024).toFixed(1)} KB`;
+          this.openDrawer('chat');
+          void this.handleUserPrompt(
+            'Explain clearly what is inside this circled screen capture. If it shows code or an error, explain the mistake and suggest a fix.',
+            data.data_url,
+          );
+          return;
+        }
+      }
+    } catch {
+      // companion-win offline -> fall through cleanly to Web HTML5 lasso fallback
+    }
+
+    // 2. Web / Desktop browser fallback via getDisplayMedia -> HTML5 Canvas lasso
+    try {
+      const frame = await captureDisplayFrame();
+      await this.runLassoOnDataUrl(frame);
+    } catch (err) {
+      this.openDrawer('vision');
+      this.showTranscript(
+        `Paste a screenshot (Ctrl+V) or upload an image to circle it (${err instanceof Error ? err.message : 'screen capture unavailable'}).`,
+        false,
+        true,
+      );
+    }
+  }
+
+  private async quickCameraSnapAndAsk(prompt: string): Promise<void> {
+    this.hologram.setForm('vision');
+    this.renderFormChip();
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: this.visionFacingMode, width: { ideal: 1024 }, height: { ideal: 768 } },
+        audio: false,
+      });
+      try {
+        const video = document.createElement('video');
+        video.srcObject = stream;
+        video.muted = true;
+        video.playsInline = true;
+        await video.play();
+        await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+        const compressed = compressImageSource(video, { maxEdge: 1024, quality: 0.82 });
+        this.visionPreviewUrl = compressed.dataUrl;
+        this.visionMeta = `${compressed.width}×${compressed.height}px · ${(compressed.approxBytes / 1024).toFixed(1)} KB`;
+        this.openDrawer('chat');
+        void this.handleUserPrompt(prompt, compressed.dataUrl);
+      } finally {
+        stream.getTracks().forEach((t) => t.stop());
+      }
+    } catch (err) {
+      this.openDrawer('vision');
+      this.showTranscript(`Camera snap error: ${err instanceof Error ? err.message : String(err)}`, true, true);
+    }
+  }
+
   private renderVisionTab(): void {
-    const activeVisionModel = this.settings.freeAiApiKey.trim()
-      ? this.settings.freeAiModels.vision
-      : this.settings.nvidiaApiKey.trim()
-        ? this.settings.nvidiaModels.vision
-        : this.settings.freeAiModels.vision;
+    const activeVisionModel =
+      this.settings.visionModel.trim() ||
+      (this.settings.freeAiApiKey.trim()
+        ? this.settings.freeAiModels.vision
+        : this.settings.nvidiaApiKey.trim()
+          ? this.settings.nvidiaModels.vision
+          : this.settings.freeAiModels.vision);
+    const activeProvider = this.settings.visionProvider === 'auto' ? 'Auto' : this.settings.visionProvider.toUpperCase();
     this.drawerBodyEl.innerHTML = `
       <div class="card">
-        <div class="card-title">Camera Vision AI</div>
-        <div class="muted-note">Capture a frame or upload an image. It is compressed locally and sent only to your configured Vision model (${escapeHtml(activeVisionModel)}).</div>
+        <div class="row-between">
+          <span class="card-title">Camera Vision &amp; Circle-to-Explain</span>
+          <span class="muted-note">${escapeHtml(activeProvider)}</span>
+        </div>
+        <div class="muted-note">Images auto-compress to <strong>≤1024 px · 0.82</strong> before sending to <code>${escapeHtml(activeVisionModel || 'active vision slot')}</code>. Tip: press <strong>Ctrl+V</strong> anywhere to circle a pasted screenshot!</div>
         <video class="vision-video" id="vision-video" autoplay muted playsinline style="display:${this.visionStream ? 'block' : 'none'}"></video>
         ${this.visionPreviewUrl ? `<img src="${this.visionPreviewUrl}" alt="Vision capture preview" style="width:100%;border-radius:12px;max-height:220px;object-fit:contain;background:#000" />` : ''}
+        ${this.visionMeta ? `<div class="muted-note">Compressed: <strong>${escapeHtml(this.visionMeta)}</strong></div>` : ''}
         <div class="row">
           <button class="btn" id="btn-cam-start">${this.visionStream ? 'Stop Camera' : 'Open Camera'}</button>
-          <button class="btn primary" id="btn-cam-capture" ${this.visionStream ? '' : 'disabled'}>Capture Frame</button>
-          <label class="btn" style="cursor:pointer">Upload Image
+          <button class="btn" id="btn-cam-flip">${this.visionFacingMode === 'environment' ? 'Rear Cam' : 'Front Cam'}</button>
+          <button class="btn primary" id="btn-cam-capture" ${this.visionStream ? '' : 'disabled'}>Snap Frame</button>
+          <label class="btn" style="cursor:pointer">Upload
             <input id="vision-file" type="file" accept="image/*" style="display:none" />
           </label>
+        </div>
+        <div class="row">
+          <button class="btn" id="btn-screen-circle">Circle Screen</button>
+          <button class="btn" id="btn-lasso-preview" ${this.visionPreviewUrl ? '' : 'disabled'}>Circle This Image</button>
         </div>
         <label class="field">Question about image
           <input id="vision-prompt" type="text" value="Explain clearly what is in this image." />
@@ -1345,6 +1541,14 @@ export class NovaApp {
       videoEl.srcObject = this.visionStream;
     }
 
+    this.drawerBodyEl.querySelector('#btn-cam-flip')?.addEventListener('click', () => {
+      this.visionFacingMode = this.visionFacingMode === 'environment' ? 'user' : 'environment';
+      if (this.visionStream) {
+        this.stopVisionPreview();
+      }
+      this.renderDrawer();
+    });
+
     this.drawerBodyEl.querySelector('#btn-cam-start')?.addEventListener('click', async () => {
       if (this.visionStream) {
         this.stopVisionPreview();
@@ -1353,7 +1557,7 @@ export class NovaApp {
       }
       try {
         this.visionStream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 480 } },
+          video: { facingMode: this.visionFacingMode, width: { ideal: 1024 }, height: { ideal: 768 } },
           audio: false,
         });
         this.renderDrawer();
@@ -1364,26 +1568,33 @@ export class NovaApp {
 
     this.drawerBodyEl.querySelector('#btn-cam-capture')?.addEventListener('click', () => {
       if (!videoEl || videoEl.readyState < 2) return;
-      const c = document.createElement('canvas');
-      const maxW = 768;
-      const scale = Math.min(1, maxW / Math.max(1, videoEl.videoWidth));
-      c.width = Math.round(videoEl.videoWidth * scale);
-      c.height = Math.round(videoEl.videoHeight * scale);
-      c.getContext('2d')?.drawImage(videoEl, 0, 0, c.width, c.height);
-      this.visionPreviewUrl = c.toDataURL('image/jpeg', 0.8);
+      const compressed = compressImageSource(videoEl, { maxEdge: 1024, quality: 0.82 });
+      this.visionPreviewUrl = compressed.dataUrl;
+      this.visionMeta = `${compressed.width}×${compressed.height}px · ${(compressed.approxBytes / 1024).toFixed(1)} KB`;
       this.stopVisionPreview();
       this.renderDrawer();
     });
 
-    this.drawerBodyEl.querySelector<HTMLInputElement>('#vision-file')?.addEventListener('change', (e) => {
+    this.drawerBodyEl.querySelector<HTMLInputElement>('#vision-file')?.addEventListener('change', async (e) => {
       const file = (e.target as HTMLInputElement).files?.[0];
       if (!file) return;
-      const reader = new FileReader();
-      reader.onload = () => {
-        this.visionPreviewUrl = String(reader.result);
+      try {
+        const compressed = await compressBlobOrFile(file, { maxEdge: 1024, quality: 0.82 });
+        this.visionPreviewUrl = compressed.dataUrl;
+        this.visionMeta = `${compressed.width}×${compressed.height}px · ${(compressed.approxBytes / 1024).toFixed(1)} KB`;
         this.renderDrawer();
-      };
-      reader.readAsDataURL(file);
+      } catch (err) {
+        this.showTranscript(err instanceof Error ? err.message : 'Image load failed', true, true);
+      }
+    });
+
+    this.drawerBodyEl.querySelector('#btn-screen-circle')?.addEventListener('click', () => {
+      void this.triggerCircleToExplain();
+    });
+
+    this.drawerBodyEl.querySelector('#btn-lasso-preview')?.addEventListener('click', () => {
+      if (!this.visionPreviewUrl) return;
+      void this.runLassoOnDataUrl(this.visionPreviewUrl);
     });
 
     this.drawerBodyEl.querySelector('#btn-vision-ask')?.addEventListener('click', () => {
@@ -1391,6 +1602,8 @@ export class NovaApp {
       const prompt =
         this.drawerBodyEl.querySelector<HTMLInputElement>('#vision-prompt')?.value.trim() ||
         'Explain what you see.';
+      this.hologram.setForm('vision');
+      this.renderFormChip();
       this.activeDrawerTab = 'chat';
       this.renderDrawer();
       void this.handleUserPrompt(prompt, this.visionPreviewUrl);
@@ -1526,6 +1739,34 @@ export class NovaApp {
         </label>
         <label class="field">OpenRouter Free Model
           <input id="cfg-or-model" value="${escapeHtml(this.settings.openRouterModel)}" />
+        </label>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Dedicated Vision Model Router</div>
+        <label class="field">Vision Provider
+          <select id="cfg-vision-provider" style="background-color:#0f172a;color:#f8fafc;">
+            <option ${optStyle} value="auto" ${this.settings.visionProvider === 'auto' ? 'selected' : ''}>Auto (follow active priority order)</option>
+            <option ${optStyle} value="freeai" ${this.settings.visionProvider === 'freeai' ? 'selected' : ''}>FreeAI</option>
+            <option ${optStyle} value="groq" ${this.settings.visionProvider === 'groq' ? 'selected' : ''}>Groq</option>
+            <option ${optStyle} value="openrouter" ${this.settings.visionProvider === 'openrouter' ? 'selected' : ''}>OpenRouter</option>
+            <option ${optStyle} value="nvidia" ${this.settings.visionProvider === 'nvidia' ? 'selected' : ''}>NVIDIA NIM</option>
+          </select>
+        </label>
+        <div class="row">
+          <button class="btn" id="btn-fetch-vision-models">Fetch Available Models</button>
+          <span class="muted-note">${escapeHtml(this.visionSlotFetchStatus)}</span>
+        </div>
+        <label class="field">Vision Model Override
+          <div class="model-picker">
+            <select id="cfg-vision-model-select" class="model-select" style="background-color:#0f172a;color:#f8fafc;">${makeModelOptions(
+              this.settings.visionProvider === 'auto'
+                ? []
+                : resolveSelectableModels(this.fetchedModels[this.settings.visionProvider] ?? []),
+              this.settings.visionModel,
+            )}</select>
+            <input id="cfg-vision-model" type="text" value="${escapeHtml(this.settings.visionModel)}" placeholder="Leave blank to use provider slot default" autocomplete="off" spellcheck="false" />
+          </div>
         </label>
       </div>
 
@@ -1712,6 +1953,8 @@ export class NovaApp {
       this.settings.nvidiaModels.vision = this.val('#cfg-nv-vision').trim();
       this.settings.groqModel = this.val('#cfg-groq-model').trim();
       this.settings.openRouterModel = this.val('#cfg-or-model').trim();
+      this.settings.visionProvider = this.val('#cfg-vision-provider') as NovaSettings['visionProvider'];
+      this.settings.visionModel = this.val('#cfg-vision-model').trim();
       const rawTimeout = Number(this.val('#cfg-timeout-ms'));
       if (Number.isFinite(rawTimeout) && rawTimeout >= 2000) {
         this.settings.firstByteTimeoutMs = Math.min(120_000, Math.round(rawTimeout));
@@ -1915,6 +2158,53 @@ export class NovaApp {
         this.calibrationStatus = `Calibrated! Floor=${res.ambientFloor}, SNR=${res.recommendedSnr}×`;
       } catch (err) {
         this.calibrationStatus = err instanceof Error ? err.message : 'Calibration failed';
+      }
+      this.renderDrawer();
+    });
+
+    this.drawerBodyEl.querySelector<HTMLSelectElement>('#cfg-vision-provider')?.addEventListener('change', (e) => {
+      this.settings.visionProvider = (e.target as HTMLSelectElement).value as NovaSettings['visionProvider'];
+      saveSettings(this.settings);
+      this.renderDrawer();
+    });
+    this.drawerBodyEl.querySelector<HTMLSelectElement>('#cfg-vision-model-select')?.addEventListener('change', (e) => {
+      const val = (e.target as HTMLSelectElement).value.trim();
+      const inp = this.drawerBodyEl.querySelector<HTMLInputElement>('#cfg-vision-model');
+      if (inp) inp.value = val;
+      this.settings.visionModel = val;
+    });
+    this.drawerBodyEl.querySelector('#btn-fetch-vision-models')?.addEventListener('click', async () => {
+      const check = readInputs();
+      if (!check.ok) {
+        this.visionSlotFetchStatus = check.error ?? INVALID_HEADER_MESSAGE;
+        this.showTranscript(this.visionSlotFetchStatus, true, true);
+        this.renderDrawer();
+        return;
+      }
+      saveSettings(this.settings);
+      const targetProvider: ProviderId =
+        this.settings.visionProvider !== 'auto'
+          ? this.settings.visionProvider
+          : this.settings.freeAiApiKey.trim()
+            ? 'freeai'
+            : this.settings.groqApiKey.trim()
+              ? 'groq'
+              : this.settings.openRouterApiKey.trim()
+                ? 'openrouter'
+                : 'nvidia';
+      this.settings.visionProvider = targetProvider;
+      this.visionSlotFetchStatus = `Fetching ${targetProvider.toUpperCase()}…`;
+      this.renderDrawer();
+      try {
+        const list = await fetchAvailableModels(targetProvider, this.settings);
+        this.fetchedModels[targetProvider] = list;
+        const picked = pickPreferredModel(list, 'vision', this.settings.visionModel);
+        if (picked) this.settings.visionModel = picked;
+        saveSettings(this.settings);
+        this.visionSlotFetchStatus = `Loaded ${list.length} (${targetProvider.toUpperCase()})`;
+      } catch (err) {
+        this.visionSlotFetchStatus = err instanceof Error ? err.message : 'Fetch failed';
+        this.showTranscript(this.visionSlotFetchStatus, true, true);
       }
       this.renderDrawer();
     });

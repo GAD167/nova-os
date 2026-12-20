@@ -391,6 +391,27 @@ export function resolveProviderOrder(
       }
     : null;
 
+  if (slot === 'vision' && settings.visionProvider !== 'auto') {
+    const selected =
+      settings.visionProvider === 'freeai'
+        ? freeAiEntry
+        : settings.visionProvider === 'groq'
+          ? groqEntry
+          : settings.visionProvider === 'openrouter'
+            ? openRouterEntry
+            : nvidiaEntry;
+    if (selected) {
+      const overrideModel = settings.visionModel.trim() || selected.model;
+      order.push({ provider: selected.provider, model: overrideModel });
+    }
+    for (const fallback of [freeAiEntry, groqEntry, openRouterEntry, nvidiaEntry]) {
+      if (fallback && !order.some((o) => o.provider === fallback.provider)) {
+        order.push(fallback);
+      }
+    }
+    return order;
+  }
+
   if (slot === 'fast' && groqEntry) {
     order.push(groqEntry);
     if (freeAiEntry) order.push(freeAiEntry);
