@@ -176,6 +176,99 @@ body {
   cursor: pointer;
 }
 
+.pill-badge.wake-btn {
+  cursor: pointer;
+  border-color: rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text-dim);
+  transition: border-color 0.2s, background 0.2s, color 0.2s;
+}
+
+.pill-badge.wake-btn.armed {
+  border-color: rgba(52, 245, 181, 0.5);
+  background: rgba(52, 245, 181, 0.14);
+  color: var(--emerald);
+}
+
+.pill-badge.wake-btn.paused {
+  border-color: rgba(255, 188, 59, 0.45);
+  background: rgba(255, 188, 59, 0.14);
+  color: var(--amber);
+}
+
+.pill-badge.wake-btn.error {
+  border-color: rgba(255, 91, 118, 0.5);
+  background: rgba(255, 91, 118, 0.14);
+  color: #ffb3c0;
+}
+
+.heard-line {
+  pointer-events: none;
+  position: fixed;
+  top: 100px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  background: rgba(6, 12, 24, 0.58);
+  border: 1px solid rgba(72, 232, 255, 0.16);
+  font-size: 11px;
+  font-family: var(--font-mono);
+  color: var(--text-dim);
+  max-width: min(86vw, 420px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0;
+  transition: opacity 0.25s ease;
+}
+
+.heard-line.visible {
+  opacity: 0.9;
+}
+
+/* ---------- Mini Corner Gesture Camera Overlay (120x90) ---------- */
+.gesture-pip {
+  pointer-events: auto;
+  position: fixed;
+  bottom: 92px;
+  right: 16px;
+  width: 124px;
+  padding: 2px;
+  border-radius: 12px;
+  background: rgba(6, 12, 24, 0.78);
+  border: 1px solid rgba(72, 232, 255, 0.35);
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.55);
+  display: none;
+  flex-direction: column;
+  gap: 2px;
+  z-index: 18;
+  backdrop-filter: blur(10px);
+}
+
+.gesture-pip.visible {
+  display: flex;
+}
+
+.gesture-pip canvas {
+  width: 120px;
+  height: 90px;
+  border-radius: 9px;
+  background: #02040a;
+  display: block;
+}
+
+.gesture-pip-label {
+  font-size: 10px;
+  font-family: var(--font-mono);
+  text-align: center;
+  color: var(--cyan);
+  padding: 2px 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 /* ---------- Subtle Form Indicator ---------- */
 .form-chip {
   pointer-events: auto;

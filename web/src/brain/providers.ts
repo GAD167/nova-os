@@ -330,8 +330,35 @@ async function openChatStream(
 }
 
 /**
+ * Picks the fastest instruct/chat model from a fetched Groq /models list.
+ */
+export function pickFastestGroqModel(models: ModelInfo[], currentModel = ''): string {
+  const nonChat = /(whisper|tts|orpheus|guard|embed|audio|safeguard)/i;
+  const chatModels = models.filter((m) => !nonChat.test(m.id));
+  const pool = chatModels.length > 0 ? chatModels : models;
+  if (pool.length === 0) return currentModel.trim() || 'openai/gpt-oss-20b';
+
+  const preferredPatterns = [
+    /llama-3\.1-8b-instant/i,
+    /gpt-oss-20b/i,
+    /qwen.*(27b|32b|14b|8b)/i,
+    /llama-3\.3-70b/i,
+    /gpt-oss-120b/i,
+  ];
+  for (const re of preferredPatterns) {
+    const match = pool.find((m) => re.test(m.id));
+    if (match) return match.id;
+  }
+  if (currentModel.trim() && pool.some((m) => m.id === currentModel.trim())) {
+    return currentModel.trim();
+  }
+  return pool[0].id;
+}
+
+/**
  * Ordered list of enabled providers for failover:
- * Primary: FreeAI -> Backup 1: Groq -> Backup 2: OpenRouter -> Optional: NVIDIA NIM
+ * - Fast Voice slot: Groq first when key is present (ultra-low latency) -> FreeAI -> OpenRouter -> Optional NVIDIA
+ * - Coding / Reasoning / Vision slots: FreeAI first -> Groq -> OpenRouter -> Optional NVIDIA
  */
 export function resolveProviderOrder(
   settings: NovaSettings,
@@ -339,33 +366,41 @@ export function resolveProviderOrder(
 ): Array<{ provider: ProviderId; model: string }> {
   const order: Array<{ provider: ProviderId; model: string }> = [];
 
-  if (settings.freeAiApiKey.trim()) {
-    order.push({
-      provider: 'freeai',
-      model: settings.freeAiModels[slot] || settings.freeAiModels.fast || 'auto/chat:free',
-    });
+  const freeAiEntry = settings.freeAiApiKey.trim()
+    ? {
+        provider: 'freeai' as const,
+        model: settings.freeAiModels[slot] || settings.freeAiModels.fast || 'auto/chat:free',
+      }
+    : null;
+  const groqEntry = settings.groqApiKey.trim()
+    ? {
+        provider: 'groq' as const,
+        model: settings.groqModel.trim() || 'openai/gpt-oss-20b',
+      }
+    : null;
+  const openRouterEntry = settings.openRouterApiKey.trim()
+    ? {
+        provider: 'openrouter' as const,
+        model: settings.openRouterModel.trim() || 'openrouter/free',
+      }
+    : null;
+  const nvidiaEntry = settings.nvidiaApiKey.trim()
+    ? {
+        provider: 'nvidia' as const,
+        model: settings.nvidiaModels[slot] || settings.nvidiaModels.fast,
+      }
+    : null;
+
+  if (slot === 'fast' && groqEntry) {
+    order.push(groqEntry);
+    if (freeAiEntry) order.push(freeAiEntry);
+  } else {
+    if (freeAiEntry) order.push(freeAiEntry);
+    if (groqEntry) order.push(groqEntry);
   }
 
-  if (settings.groqApiKey.trim()) {
-    order.push({
-      provider: 'groq',
-      model: settings.groqModel.trim() || 'openai/gpt-oss-120b',
-    });
-  }
-
-  if (settings.openRouterApiKey.trim()) {
-    order.push({
-      provider: 'openrouter',
-      model: settings.openRouterModel.trim() || 'openrouter/free',
-    });
-  }
-
-  if (settings.nvidiaApiKey.trim()) {
-    order.push({
-      provider: 'nvidia',
-      model: settings.nvidiaModels[slot] || settings.nvidiaModels.fast,
-    });
-  }
+  if (openRouterEntry) order.push(openRouterEntry);
+  if (nvidiaEntry) order.push(nvidiaEntry);
 
   return order;
 }

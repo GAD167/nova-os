@@ -2,9 +2,10 @@ import { AudioAnalyser } from '../audio/analyser';
 import { ClapEngine } from '../audio/clapEngine';
 import { NovaStateMachine } from '../audio/stateMachine';
 import { ProviderCircuitBreaker } from '../brain/circuitBreaker';
+import { matchLocalFastPath } from '../brain/fastPath';
 import {
   extractCompletedSentences,
-  parseFormTags,
+  parseResponseTags,
   stripIncompleteFormTag,
 } from '../brain/formParser';
 import {
@@ -15,6 +16,7 @@ import {
 import {
   INVALID_HEADER_MESSAGE,
   fetchAvailableModels,
+  pickFastestGroqModel,
   pickPreferredModel,
   resolveFreeAiBaseUrl,
   resolveNvidiaBaseUrl,
@@ -44,7 +46,7 @@ import {
   type NovaState,
   type ProviderId,
 } from '../types/nova';
-import { SpeechService } from '../voice/speechService';
+import { SpeechService, type WakeEngineState } from '../voice/speechService';
 import {
   TRANSLATOR_LANGUAGES,
   TranslatorSession,
@@ -96,7 +98,13 @@ export class NovaApp {
   private calibrationStatus = '';
   private calibrationPct = 0;
   private freeAiFetchStatus = '';
+  private groqFetchStatus = '';
   private modelFetchStatus = '';
+  private wakeBadgeText = 'Wake: Stopped';
+  private wakeState: WakeEngineState = 'stopped';
+  private wakeDetail = '';
+  private heardTimer: number | null = null;
+  private pipVisible = true;
   private visionStream: MediaStream | null = null;
   private visionPreviewUrl: string | null = null;
 
@@ -104,9 +112,14 @@ export class NovaApp {
   private clockEl!: HTMLElement;
   private statusDotEl!: HTMLElement;
   private wakeStatusEl!: HTMLElement;
+  private armWakeBtn!: HTMLButtonElement;
+  private heardEl!: HTMLElement;
   private brainBadgeEl!: HTMLElement;
   private fpsEl!: HTMLElement;
   private camChipEl!: HTMLElement;
+  private pipEl!: HTMLElement;
+  private pipCanvasEl!: HTMLCanvasElement;
+  private pipLabelEl!: HTMLElement;
   private formChipEl!: HTMLElement;
   private transcriptEl!: HTMLElement;
   private quickInputBar!: HTMLElement;
@@ -138,7 +151,18 @@ export class NovaApp {
         this.showTranscript(text, false, true);
         void this.handleUserPrompt(text);
       },
-      onWakePhrase: () => this.triggerWake('voice_wake'),
+      onWakePhrase: (heard) => {
+        this.showHeard(`Wake! "${heard}"`);
+        this.triggerWake('voice_wake');
+      },
+      onWakeHeard: (transcript) => {
+        this.showHeard(transcript);
+      },
+      onWakeStateChange: (state, detail) => {
+        this.wakeState = state;
+        this.wakeDetail = detail ?? '';
+        this.updateWakePill();
+      },
       onError: (err) => this.showTranscript(err, true, true),
       onSpeakingChange: (speaking) => {
         if (!speaking && this.fsm.state === 'SPEAKING') {
@@ -173,8 +197,17 @@ export class NovaApp {
         this.gestureStatusText = label;
         this.gestureBtn?.classList.toggle('active', active);
         this.camChipEl.style.display = active ? 'inline-flex' : 'none';
+        this.pipEl?.classList.toggle('visible', active && this.pipVisible);
+        if (active) {
+          this.gestures.attachPreviewCanvas(this.pipCanvasEl);
+        } else {
+          this.gestures.attachPreviewCanvas(null);
+        }
         if (error) this.showTranscript(`Gestures: ${error}`, true, true);
         this.updateTopPill();
+      },
+      onDetectedLabel: (label) => {
+        if (this.pipLabelEl) this.pipLabelEl.textContent = label;
       },
     });
 
@@ -184,8 +217,19 @@ export class NovaApp {
     this.updateClock();
     window.setInterval(() => this.updateClock(), 1000);
     this.updateTopPill();
+    this.updateWakePill();
     this.renderFormChip();
     this.renderDrawer();
+
+    // Chrome blocks mic/AudioContext before a user gesture: auto-arm wake on first click/tap
+    const autoArmOnFirstGesture = () => {
+      this.analyser.ensureContext();
+      if (this.settings.voiceWakeEnabled && !this.speech.isWakeDesired) {
+        this.speech.armWake('en-IN');
+      }
+      window.removeEventListener('pointerdown', autoArmOnFirstGesture);
+    };
+    window.addEventListener('pointerdown', autoArmOnFirstGesture, { once: true });
 
     // Register subtle keyboard shortcuts
     window.addEventListener('keydown', (e) => {
@@ -246,10 +290,10 @@ export class NovaApp {
   private handleGesture(event: GestureEvent): void {
     switch (event.type) {
       case 'orbit':
-        this.hologram.orbitBy(event.dx, event.dy);
+        this.hologram.orbitBy(event.dx, event.dy, true);
         break;
       case 'zoom':
-        this.hologram.zoomBy(event.delta);
+        this.hologram.zoomBy(event.delta, true);
         break;
       case 'stop':
         if (this.fsm.isInterruptible()) {
@@ -267,7 +311,7 @@ export class NovaApp {
         break;
       }
       case 'grab':
-        this.hologram.setGrabTarget(event.active, event.x, event.y);
+        this.hologram.setGrabTarget(event.active, event.x, event.y, true);
         break;
       case 'wave':
         if (this.fsm.isClapArmed()) {
@@ -288,9 +332,11 @@ export class NovaApp {
         <span class="pill-clock" id="nova-clock">--:--</span>
         <span class="pill-sep"></span>
         <span class="pill-item" id="nova-wake">Standby</span>
+        <span class="pill-sep"></span>
+        <button class="pill-badge wake-btn" id="nova-arm-wake" title="Toggle Hey Nova wake listener">Arm Wake</button>
         <span class="pill-sep hide-sm"></span>
         <span class="pill-badge" id="nova-brain">No Key</span>
-        <button class="pill-badge cam-live" id="nova-cam-chip" style="display:none" title="Kill camera gestures">
+        <button class="pill-badge cam-live" id="nova-cam-chip" style="display:none" title="Toggle or stop camera gestures">
           CAM ON ✕
         </button>
         <span class="pill-item hide-sm" id="nova-fps">-- FPS</span>
@@ -300,6 +346,13 @@ export class NovaApp {
         ${ICONS.sparkles()}
         <span id="nova-form-label">Aether Pearl</span>
       </button>
+
+      <div class="heard-line" id="nova-heard" aria-live="polite"></div>
+
+      <div class="gesture-pip" id="nova-gesture-pip" title="Click to hide mini camera overlay">
+        <canvas id="nova-pip-canvas" width="120" height="90"></canvas>
+        <div class="gesture-pip-label" id="nova-pip-label">No hand</div>
+      </div>
 
       <div class="bottom-zone">
         <div class="transcript-bar empty" id="nova-transcript"></div>
@@ -339,9 +392,14 @@ export class NovaApp {
     this.clockEl = this.hudRoot.querySelector('#nova-clock')!;
     this.statusDotEl = this.hudRoot.querySelector('#nova-dot')!;
     this.wakeStatusEl = this.hudRoot.querySelector('#nova-wake')!;
+    this.armWakeBtn = this.hudRoot.querySelector('#nova-arm-wake')!;
+    this.heardEl = this.hudRoot.querySelector('#nova-heard')!;
     this.brainBadgeEl = this.hudRoot.querySelector('#nova-brain')!;
     this.fpsEl = this.hudRoot.querySelector('#nova-fps')!;
     this.camChipEl = this.hudRoot.querySelector('#nova-cam-chip')!;
+    this.pipEl = this.hudRoot.querySelector('#nova-gesture-pip')!;
+    this.pipCanvasEl = this.hudRoot.querySelector('#nova-pip-canvas')!;
+    this.pipLabelEl = this.hudRoot.querySelector('#nova-pip-label')!;
     this.formChipEl = this.hudRoot.querySelector('#nova-form-chip')!;
     this.transcriptEl = this.hudRoot.querySelector('#nova-transcript')!;
     this.quickInputBar = this.hudRoot.querySelector('#nova-input-form')!;
@@ -425,6 +483,24 @@ export class NovaApp {
       saveSettings(this.settings);
     });
 
+    this.pipEl.addEventListener('click', () => {
+      this.pipVisible = !this.pipVisible;
+      this.pipEl.classList.toggle('visible', this.gestures.isRunning && this.pipVisible);
+    });
+
+    this.armWakeBtn.addEventListener('click', () => {
+      this.analyser.ensureContext();
+      if (this.speech.isWakeDesired) {
+        this.settings.voiceWakeEnabled = false;
+        saveSettings(this.settings);
+        this.speech.disarmWake();
+      } else {
+        this.settings.voiceWakeEnabled = true;
+        saveSettings(this.settings);
+        this.speech.armWake('en-IN');
+      }
+    });
+
     this.hudRoot.querySelector('#btn-keyboard')!.addEventListener('click', () => {
       this.inputOpen = !this.inputOpen;
       this.quickInputBar.classList.toggle('hidden', !this.inputOpen);
@@ -477,6 +553,37 @@ export class NovaApp {
     });
   }
 
+  private updateWakePill(): void {
+    if (!this.armWakeBtn) return;
+    this.armWakeBtn.classList.remove('armed', 'paused', 'error');
+    if (this.wakeState === 'armed') {
+      this.wakeBadgeText = 'Armed';
+      this.armWakeBtn.classList.add('armed');
+    } else if (this.wakeState === 'paused_speaking') {
+      this.wakeBadgeText = 'Paused (Speaking)';
+      this.armWakeBtn.classList.add('paused');
+    } else if (this.wakeState === 'paused_listening') {
+      this.wakeBadgeText = 'Paused (Listening)';
+      this.armWakeBtn.classList.add('paused');
+    } else if (this.wakeState === 'error') {
+      this.wakeBadgeText = this.wakeDetail ? `Wake: ${this.wakeDetail}` : 'Wake Error';
+      this.armWakeBtn.classList.add('error');
+    } else {
+      this.wakeBadgeText = 'Arm Wake';
+    }
+    this.armWakeBtn.textContent = this.wakeBadgeText;
+  }
+
+  private showHeard(text: string): void {
+    if (!this.heardEl) return;
+    this.heardEl.textContent = `Heard: ${text}`;
+    this.heardEl.classList.add('visible');
+    if (this.heardTimer !== null) clearTimeout(this.heardTimer);
+    this.heardTimer = window.setTimeout(() => {
+      this.heardEl.classList.remove('visible');
+    }, 3200);
+  }
+
   private updateTopPill(): void {
     const st = this.fsm.state;
     if (st === 'LISTENING' || st === 'WAKE_TRIGGERED') {
@@ -499,11 +606,11 @@ export class NovaApp {
       const shortModel = this.activeBadge.model.split('/').pop() ?? this.activeBadge.model;
       this.brainBadgeEl.textContent = `${this.activeBadge.provider.toUpperCase()} · ${shortModel.slice(0, 18)}`;
       this.brainBadgeEl.classList.toggle('fallback', this.activeBadge.fallbackUsed);
+    } else if (this.settings.groqApiKey.trim()) {
+      this.brainBadgeEl.textContent = 'GROQ · Fast';
+      this.brainBadgeEl.classList.remove('fallback');
     } else if (this.settings.freeAiApiKey.trim()) {
       this.brainBadgeEl.textContent = `FREEAI · ${this.settings.freeAiRouteMode}`;
-      this.brainBadgeEl.classList.remove('fallback');
-    } else if (this.settings.groqApiKey.trim()) {
-      this.brainBadgeEl.textContent = 'GROQ Ready';
       this.brainBadgeEl.classList.remove('fallback');
     } else if (this.settings.openRouterApiKey.trim()) {
       this.brainBadgeEl.textContent = 'OR Ready';
@@ -568,18 +675,61 @@ export class NovaApp {
     this.speech.stopListening();
     this.speech.stopSpeaking();
     this.activeAbort?.abort();
+
+    const translatorMode = this.translator.active;
+
+    // 1. Instant Local Fast-Path (<100ms, zero API call) for short greetings & reflexes
+    if (!translatorMode && !imageDataUrl) {
+      const hit = matchLocalFastPath(prompt);
+      if (hit) {
+        this.hologram.setForm(hit.form);
+        this.renderFormChip();
+        this.speech.setMood(hit.mood);
+
+        if (hit.action === 'stop') {
+          this.stopAllOutput('voice_stop_reflex');
+          return;
+        }
+        if (hit.action === 'mute') {
+          this.fsm.transition('MUTED', 'voice_mute_reflex');
+          this.showTranscript(hit.reply, false, true);
+          return;
+        }
+        if (hit.action === 'unmute') {
+          this.fsm.transition('IDLE_ARMED', 'voice_unmute_reflex');
+        } else if (hit.action === 'zoom_in') {
+          this.hologram.zoomBy(0.95, true);
+        } else if (hit.action === 'zoom_out') {
+          this.hologram.zoomBy(-0.95, true);
+        } else if (hit.action === 'wake') {
+          this.analyser.playCueTone('wake');
+        }
+
+        this.chatLog.push({ role: 'user', text: prompt });
+        this.chatLog.push({ role: 'assistant', text: hit.reply });
+        this.showTranscript(hit.reply, false, true);
+        this.fsm.transition('SPEAKING', `fast_path_${hit.action}`);
+        this.speech.speakQueue(hit.reply, 'en-IN', hit.mood);
+        if (this.drawerOpen && this.activeDrawerTab === 'chat') {
+          this.renderDrawer();
+        }
+        return;
+      }
+    }
+
     const abort = new AbortController();
     this.activeAbort = abort;
 
-    const translatorMode = this.translator.active;
+    const inferredForm = inferFormFromPrompt(prompt);
     const slot: ModelSlot = imageDataUrl
       ? 'vision'
-      : inferFormFromPrompt(prompt) === 'coding'
+      : inferredForm === 'coding'
         ? 'coding'
         : 'fast';
+    const isCasual = !translatorMode && !imageDataUrl && inferredForm === 'ambient' && prompt.length < 90;
 
     if (!translatorMode && !imageDataUrl) {
-      this.hologram.setForm(inferFormFromPrompt(prompt));
+      this.hologram.setForm(inferredForm);
       this.renderFormChip();
     }
 
@@ -592,7 +742,7 @@ export class NovaApp {
           languageLabel(this.translator.sourceLang),
           languageLabel(this.translator.targetLang),
         )
-      : buildNovaSystemPrompt(this.settings.replyLanguage);
+      : buildNovaSystemPrompt(this.settings.replyLanguage, isCasual);
 
     const userMessage: ChatMessage = imageDataUrl
       ? {
@@ -604,19 +754,18 @@ export class NovaApp {
         }
       : { role: 'user', content: prompt };
 
+    const historyLimit = isCasual ? 4 : 8;
     const contextMessages: ChatMessage[] = translatorMode
       ? [{ role: 'system', content: systemPrompt }, userMessage]
-      : [{ role: 'system', content: systemPrompt }, ...this.history.slice(-8), userMessage];
+      : [{ role: 'system', content: systemPrompt }, ...this.history.slice(-historyLimit), userMessage];
 
     let rawAccum = '';
     let spokenRemainder = '';
     let formLocked = false;
+    let moodLocked = false;
+    let activeMood: 'playful' | 'calm' | 'serious' | 'excited' = 'calm';
     let firstSentenceSpoken = false;
-    const speakLang = translatorMode
-      ? this.translator.targetLang
-      : this.settings.replyLanguage === 'tanglish'
-        ? 'en-IN'
-        : 'en-IN';
+    const speakLang = translatorMode ? this.translator.targetLang : 'en-IN';
 
     try {
       const result = await streamChatCompletion({
@@ -631,12 +780,17 @@ export class NovaApp {
         },
         onToken: (delta) => {
           rawAccum += delta;
-          if (!formLocked) {
-            const parsed = parseFormTags(rawAccum);
-            if (parsed.form) {
+          if (!formLocked || !moodLocked) {
+            const parsed = parseResponseTags(rawAccum);
+            if (!formLocked && parsed.form) {
               formLocked = true;
               this.hologram.setForm(parsed.form);
               this.renderFormChip();
+            }
+            if (!moodLocked && parsed.mood) {
+              moodLocked = true;
+              activeMood = parsed.mood;
+              this.speech.setMood(parsed.mood);
             }
           }
 
@@ -645,32 +799,34 @@ export class NovaApp {
             this.showTranscript(visible.trim().slice(-240), false, false);
           }
 
-          // Stream first completed sentence straight into TTS for low latency
+          // Stream Sentence 1 immediately to TTS as soon as punctuation completes
           spokenRemainder += delta;
           const cleanSpoken = stripIncompleteFormTag(spokenRemainder);
-          if (cleanSpoken.length >= 16) {
-            const { sentences, remainder } = extractCompletedSentences(cleanSpoken);
-            if (sentences.length > 0) {
-              if (!firstSentenceSpoken) {
-                firstSentenceSpoken = true;
-                this.fsm.transition('SPEAKING', 'tts_first_sentence');
-              }
-              for (const s of sentences) {
-                this.speech.speakQueue(s, speakLang);
-              }
-              spokenRemainder = remainder;
+          const { sentences, remainder } = extractCompletedSentences(cleanSpoken);
+          if (sentences.length > 0) {
+            if (!firstSentenceSpoken) {
+              firstSentenceSpoken = true;
+              this.fsm.transition('SPEAKING', 'tts_first_sentence');
             }
+            for (const s of sentences) {
+              this.speech.speakQueue(s, speakLang, activeMood);
+            }
+            spokenRemainder = remainder;
           }
         },
       });
 
-      const finalParsed = parseFormTags(result.fullText);
+      const finalParsed = parseResponseTags(result.fullText);
+      if (finalParsed.mood) {
+        activeMood = finalParsed.mood;
+        this.speech.setMood(finalParsed.mood);
+      }
       const reply = finalParsed.cleanText.trim();
 
       const tail = stripIncompleteFormTag(spokenRemainder).trim();
       if (tail) {
         this.fsm.transition('SPEAKING', 'tts_tail');
-        this.speech.speakQueue(tail, speakLang);
+        this.speech.speakQueue(tail, speakLang, activeMood);
       } else if (!firstSentenceSpoken) {
         this.fsm.transition('IDLE_ARMED', 'no_tts_output');
       }
@@ -1042,15 +1198,22 @@ export class NovaApp {
       </div>
 
       <div class="card">
-        <div class="card-title">Circuit-Breaker Free Fallbacks</div>
-        <label class="field">Backup 1 — Groq API Key (${escapeHtml(redactKeyStatus(this.settings.groqApiKey))})
+        <div class="card-title">Fast Voice (Groq) & OpenRouter Fallbacks</div>
+        <label class="field">Groq API Key — top default for Fast Voice when set (${escapeHtml(redactKeyStatus(this.settings.groqApiKey))})
           <div class="row" style="flex-wrap:nowrap">
             <input id="cfg-groq-key" type="password" value="" autocomplete="off" spellcheck="false" placeholder="${this.settings.groqApiKey ? 'Saved — leave blank to keep or paste new key' : 'gsk_...'}" style="flex:1" />
             ${this.settings.groqApiKey ? `<button class="btn danger" type="button" id="btn-clear-groq-key">Clear</button>` : ''}
           </div>
         </label>
-        <label class="field">Groq Model
-          <input id="cfg-groq-model" value="${escapeHtml(this.settings.groqModel)}" />
+        <div class="row">
+          <button class="btn" id="btn-fetch-groq-models">Fetch Groq Models</button>
+          <span class="muted-note">${escapeHtml(this.groqFetchStatus)}</span>
+        </div>
+        <label class="field">Groq Model (fastest instruct model auto-picked)
+          <div class="model-picker">
+            <select id="cfg-groq-select" class="model-select" style="background-color:#0f172a;color:#f8fafc;">${makeModelOptions(resolveSelectableModels(this.fetchedModels.groq ?? []), this.settings.groqModel)}</select>
+            <input id="cfg-groq-model" value="${escapeHtml(this.settings.groqModel)}" autocomplete="off" spellcheck="false" />
+          </div>
         </label>
         <label class="field">Backup 2 — OpenRouter API Key (${escapeHtml(redactKeyStatus(this.settings.openRouterApiKey))})
           <div class="row" style="flex-wrap:nowrap">
@@ -1441,14 +1604,46 @@ export class NovaApp {
       this.renderDrawer();
     });
 
+    this.drawerBodyEl.querySelector<HTMLSelectElement>('#cfg-groq-select')?.addEventListener('change', (e) => {
+      const val = (e.target as HTMLSelectElement).value.trim();
+      const inp = this.drawerBodyEl.querySelector<HTMLInputElement>('#cfg-groq-model');
+      if (inp) inp.value = val;
+      this.settings.groqModel = val;
+    });
+
+    this.drawerBodyEl.querySelector('#btn-fetch-groq-models')?.addEventListener('click', async () => {
+      const check = readInputs();
+      if (!check.ok) {
+        this.groqFetchStatus = check.error ?? INVALID_HEADER_MESSAGE;
+        this.showTranscript(this.groqFetchStatus, true, true);
+        this.renderDrawer();
+        return;
+      }
+      saveSettings(this.settings);
+      this.groqFetchStatus = 'Fetching…';
+      this.renderDrawer();
+      try {
+        const list = await fetchAvailableModels('groq', this.settings);
+        this.fetchedModels.groq = list;
+        const fastest = pickFastestGroqModel(list, this.settings.groqModel);
+        this.settings.groqModel = fastest;
+        saveSettings(this.settings);
+        this.groqFetchStatus = `Loaded ${list.length} · Fastest: ${fastest}`;
+      } catch (err) {
+        this.groqFetchStatus = err instanceof Error ? err.message : 'Fetch failed';
+        this.showTranscript(this.groqFetchStatus, true, true);
+      }
+      this.renderDrawer();
+    });
+
     this.drawerBodyEl.querySelector<HTMLInputElement>('#cfg-voice-wake')?.addEventListener('change', (e) => {
       const checked = (e.target as HTMLInputElement).checked;
       this.settings.voiceWakeEnabled = checked;
       saveSettings(this.settings);
       if (checked) {
-        this.speech.startListening({ lang: 'en-IN', wakePhraseOnly: true });
-      } else if (this.fsm.state === 'IDLE_ARMED') {
-        this.speech.stopListening();
+        this.speech.armWake('en-IN');
+      } else {
+        this.speech.disarmWake();
       }
     });
   }

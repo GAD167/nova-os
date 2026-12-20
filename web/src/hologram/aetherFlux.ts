@@ -67,6 +67,9 @@ export class AetherFluxHologram {
   private targetRotX = 0;
   private camZ = 4.35;
   private targetCamZ = 4.35;
+  private groupScale = 1.0;
+  private targetGroupScale = 1.0;
+  private gestureActiveUntilMs = 0;
   private grabX = 0;
   private grabY = 0;
   private targetGrabX = 0;
@@ -350,19 +353,27 @@ export class AetherFluxHologram {
     this.emitTelemetry();
   }
 
-  orbitBy(dx: number, dy: number): void {
+  yieldToGesture(durationMs = 500): void {
+    this.gestureActiveUntilMs = Math.max(this.gestureActiveUntilMs, performance.now() + durationMs);
+  }
+
+  orbitBy(dx: number, dy: number, fromGesture = false): void {
+    if (fromGesture) this.yieldToGesture(600);
     this.targetRotY += dx;
-    this.targetRotX = Math.max(-0.9, Math.min(0.9, this.targetRotX + dy));
+    this.targetRotX = Math.max(-1.25, Math.min(1.25, this.targetRotX + dy));
   }
 
-  zoomBy(delta: number): void {
-    this.targetCamZ = Math.max(2.6, Math.min(7.2, this.targetCamZ - delta));
+  zoomBy(delta: number, fromGesture = false): void {
+    if (fromGesture) this.yieldToGesture(600);
+    this.targetCamZ = Math.max(2.3, Math.min(7.5, this.targetCamZ - delta));
+    this.targetGroupScale = Math.max(0.55, Math.min(1.85, this.targetGroupScale + delta * 0.24));
   }
 
-  setGrabTarget(active: boolean, x: number, y: number): void {
+  setGrabTarget(active: boolean, x: number, y: number, fromGesture = false): void {
+    if (fromGesture && active) this.yieldToGesture(600);
     if (active) {
-      this.targetGrabX = Math.max(-1.6, Math.min(1.6, x));
-      this.targetGrabY = Math.max(-1.1, Math.min(1.1, y));
+      this.targetGrabX = Math.max(-1.8, Math.min(1.8, x));
+      this.targetGrabY = Math.max(-1.2, Math.min(1.2, y));
     } else {
       this.targetGrabX = 0;
       this.targetGrabY = 0;
@@ -508,17 +519,27 @@ export class AetherFluxHologram {
     this.particleUniforms.uSplitWave.value = this.morphSplitWave;
     this.particleUniforms.uRibbonMix.value = this.morphRibbonMix;
 
-    // Gentle idle drift + smoothed user/gesture orbit
-    this.targetRotY += dt * (this.currentForm === 'coding' ? 0.24 : 0.12);
-    this.rotY += (this.targetRotY - this.rotY) * Math.min(1, dt * 8);
-    this.rotX += (this.targetRotX - this.rotX) * Math.min(1, dt * 8);
-    this.camZ += (this.targetCamZ - this.camZ) * Math.min(1, dt * 7);
-    this.grabX += (this.targetGrabX - this.grabX) * Math.min(1, dt * 8);
-    this.grabY += (this.targetGrabY - this.grabY) * Math.min(1, dt * 8);
+    // Yield idle auto-drift while a hand gesture is actively steering the hologram
+    const gestureActive = nowMs < this.gestureActiveUntilMs;
+    if (!gestureActive) {
+      this.targetRotY += dt * (this.currentForm === 'coding' ? 0.24 : 0.12);
+    }
+    const smoothRate = gestureActive ? 14 : 8;
+    this.rotY += (this.targetRotY - this.rotY) * Math.min(1, dt * smoothRate);
+    this.rotX += (this.targetRotX - this.rotX) * Math.min(1, dt * smoothRate);
+    this.camZ += (this.targetCamZ - this.camZ) * Math.min(1, dt * (gestureActive ? 12 : 7));
+    this.groupScale += (this.targetGroupScale - this.groupScale) * Math.min(1, dt * (gestureActive ? 12 : 7));
+    this.grabX += (this.targetGrabX - this.grabX) * Math.min(1, dt * smoothRate);
+    this.grabY += (this.targetGrabY - this.grabY) * Math.min(1, dt * smoothRate);
 
     this.root.rotation.y = this.rotY;
     this.root.rotation.x = this.rotX;
-    this.root.position.set(this.grabX, this.grabY + Math.sin(this.elapsedSec * 0.9) * 0.04, 0);
+    this.root.scale.setScalar(this.groupScale);
+    this.root.position.set(
+      this.grabX,
+      this.grabY + (gestureActive ? 0 : Math.sin(this.elapsedSec * 0.9) * 0.04),
+      0,
+    );
     this.camera.position.z = this.camZ;
 
     // Morph secondary geometry layers cleanly

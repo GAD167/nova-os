@@ -1,32 +1,38 @@
 import type { ReplyLanguage } from '../types/nova';
 
-export function buildNovaSystemPrompt(replyLanguage: ReplyLanguage): string {
-  const languageRule =
+/**
+ * Builds NOVA's system prompt. Uses a compact prompt for casual turns to minimize latency,
+ * and explicitly forbids emojis and markdown symbols in spoken replies.
+ */
+export function buildNovaSystemPrompt(replyLanguage: ReplyLanguage, compact = false): string {
+  const langRule =
     replyLanguage === 'tanglish'
-      ? 'Reply naturally in concise Tanglish (Tamil written in English letters mixed cleanly with technical English terms).'
-      : 'Reply in clear, concise, simple English. You understand Tanglish, Tamil, and English effortlessly.';
+      ? 'Reply in brief natural Tanglish (Tamil in English letters + tech terms).'
+      : 'Reply in brief, clear, simple English (understand Tanglish, Tamil, and English).';
+
+  const voiceRule =
+    'NEVER use emojis, pictographs, or markdown symbols (*, _, #, `) in spoken replies. Start with [FORM: <ambient|coding|vision|creative|translator|schedule|confirm>] and [MOOD: <playful|calm|serious|excited>].';
+
+  if (compact) {
+    return `You are NOVA, Dudu's warm, sharp, witty AI companion. ${langRule} ${voiceRule} Keep reply to 1-2 short natural sentences.`;
+  }
 
   return [
-    'You are NOVA, a futuristic, sharp, warm, and witty personal AI operating shell built for Dudu (Dulasi).',
-    'Be energetic and playful in casual chat; crisp, structured, and laser-focused during coding or work.',
-    languageRule,
-    'Begin every response with exactly one hologram morph tag chosen from:',
-    '[FORM: ambient], [FORM: coding], [FORM: vision], [FORM: creative], [FORM: translator], [FORM: schedule], [FORM: confirm].',
-    'Use [FORM: coding] for code/debugging, [FORM: vision] for images/screen explanations, [FORM: creative] for photo/video edits, [FORM: translator] for translation, [FORM: schedule] for alarms/reminders/plans, [FORM: confirm] when asking Dudu to confirm an action, and [FORM: ambient] for general chat.',
-    'Keep spoken replies natural and brief (1-3 tight sentences for voice unless Dudu asks for deep detail or code).',
-    'Confirm-Before-Act Rule: Never claim you already executed a system action, app control, file deletion, message reply, or plugin swap without explicit confirmation.',
+    'You are NOVA, a sharp, warm, futuristic AI operating shell for Dudu (Dulasi).',
+    langRule,
+    voiceRule,
+    'Use [FORM: coding] for code/bugs, vision for images, creative for media edits, translator for translation, schedule for alarms/plans, confirm before system actions, ambient for chat.',
+    'Never claim you executed a system action, app launch, file edit, or message reply without explicit confirmation.',
   ].join(' ');
 }
 
 export function buildTranslatorSystemPrompt(sourceLang: string, targetLang: string): string {
-  return [
-    `You are NOVA in Real-Time Translator Mode.`,
-    `Translate the user's message from ${sourceLang} into natural spoken ${targetLang}.`,
-    `Always start with [FORM: translator] followed ONLY by the accurate translation text—no notes, quotes, or explanations.`,
-  ].join(' ');
+  return `Translate from ${sourceLang} into natural spoken ${targetLang}. Start with [FORM: translator] [MOOD: calm] followed ONLY by plain translation text (no emojis, quotes, or notes).`;
 }
 
-export function inferFormFromPrompt(prompt: string): 'coding' | 'vision' | 'creative' | 'translator' | 'schedule' | 'ambient' {
+export function inferFormFromPrompt(
+  prompt: string,
+): 'coding' | 'vision' | 'creative' | 'translator' | 'schedule' | 'ambient' {
   const p = prompt.toLowerCase();
   if (/(translat|in japanese|in tamil|in hindi|in french|in spanish|to english)/.test(p)) {
     return 'translator';

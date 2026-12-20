@@ -54,7 +54,7 @@ describe('model selection helpers', () => {
     expect(pickPreferredModel(minimal, 'fast', '')).toBe('vendor/alpha-1');
   });
 
-  it('routes FreeAI as primary provider ahead of Groq, OpenRouter, and optional NVIDIA', () => {
+  it('routes Groq first for fast voice when present, keeping FreeAI first for coding/reasoning', () => {
     const cfg: NovaSettings = {
       ...structuredClone(DEFAULT_SETTINGS),
       freeAiApiKey: 'freeai-key',
@@ -66,8 +66,8 @@ describe('model selection helpers', () => {
 
     expect(resolveFreeAiBaseUrl(cfg)).toBe('/api/freeai/v1');
     expect(resolveProviderOrder(cfg, 'fast').map((p) => p.provider)).toEqual([
-      'freeai',
       'groq',
+      'freeai',
       'openrouter',
       'nvidia',
     ]);

@@ -7,9 +7,10 @@ interface Landmark {
   z: number;
 }
 
-interface GestureEngineCallbacks {
+export interface GestureEngineCallbacks {
   onGesture: (event: GestureEvent) => void;
   onStatus?: (active: boolean, label: string, error?: string) => void;
+  onDetectedLabel?: (label: string) => void;
 }
 
 const VISION_WASM_URL =
@@ -17,32 +18,44 @@ const VISION_WASM_URL =
 const HAND_MODEL_URL =
   'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 
+// Minimal MediaPipe 21-point hand skeleton connections for the 120x90 corner overlay
+const HAND_CONNECTIONS: ReadonlyArray<[number, number]> = [
+  [0, 1], [1, 2], [2, 3], [3, 4],
+  [0, 5], [5, 6], [6, 7], [7, 8],
+  [5, 9], [9, 10], [10, 11], [11, 12],
+  [9, 13], [13, 14], [14, 15], [15, 16],
+  [13, 17], [17, 18], [18, 19], [19, 20],
+  [0, 17],
+];
+
 function dist2D(a: Landmark, b: Landmark): number {
-  const dx = a.x - b.x;
-  const dy = a.y - b.y;
-  return Math.hypot(dx, dy);
+  return Math.hypot(a.x - b.x, a.y - b.y);
 }
 
 function isFingerExtended(lm: Landmark[], tip: number, pip: number, wrist: number): boolean {
-  return dist2D(lm[tip], lm[wrist]) > dist2D(lm[pip], lm[wrist]) * 1.12;
+  return dist2D(lm[tip], lm[wrist]) > dist2D(lm[pip], lm[wrist]) * 1.1;
 }
 
 function isOpenPalm(lm: Landmark[]): boolean {
-  const index = isFingerExtended(lm, 8, 6, 0);
-  const middle = isFingerExtended(lm, 12, 10, 0);
-  const ring = isFingerExtended(lm, 16, 14, 0);
-  const pinky = isFingerExtended(lm, 20, 18, 0);
-  return index && middle && ring && pinky;
+  return (
+    isFingerExtended(lm, 8, 6, 0) &&
+    isFingerExtended(lm, 12, 10, 0) &&
+    isFingerExtended(lm, 16, 14, 0) &&
+    isFingerExtended(lm, 20, 18, 0)
+  );
 }
 
 /**
- * Decoupled 15-20 FPS MediaPipe Hand Landmarker engine running locally on a 320x240 frame.
- * Coordinates are smoothed through One-Euro Filters for lag-free 60 FPS hologram control.
+ * Decoupled ~18 FPS MediaPipe Hand Landmarker engine running locally on a 320x240 frame.
+ * Features GPU -> CPU fallback, One-Euro Filter smoothing, and an optional 120x90
+ * landmark preview canvas with live gesture label readout.
  */
 export class GestureEngine {
   private video: HTMLVideoElement | null = null;
   private canvas: HTMLCanvasElement | null = null;
   private ctx2d: CanvasRenderingContext2D | null = null;
+  private previewCanvas: HTMLCanvasElement | null = null;
+  private previewCtx: CanvasRenderingContext2D | null = null;
   private stream: MediaStream | null = null;
   private landmarker: {
     detectForVideo: (image: HTMLCanvasElement, timestampMs: number) => { landmarks: Landmark[][] };
@@ -51,13 +64,12 @@ export class GestureEngine {
   private loopId: number | null = null;
   private lastInferMs = 0;
   private active = false;
+  private lastLabel = 'No hand';
 
-  // One-Euro Filters for primary hand & pinch distance
-  private readonly fx = new OneEuroFilter(1.2, 0.05);
-  private readonly fy = new OneEuroFilter(1.2, 0.05);
-  private readonly fSpread = new OneEuroFilter(1.1, 0.04);
+  private readonly fx = new OneEuroFilter(1.25, 0.06);
+  private readonly fy = new OneEuroFilter(1.25, 0.06);
+  private readonly fSpread = new OneEuroFilter(1.15, 0.05);
 
-  // Gesture state tracking
   private prevX: number | null = null;
   private prevY: number | null = null;
   private prevSpread: number | null = null;
@@ -78,6 +90,18 @@ export class GestureEngine {
 
   get isRunning(): boolean {
     return this.active;
+  }
+
+  attachPreviewCanvas(canvas: HTMLCanvasElement | null): void {
+    this.previewCanvas = canvas;
+    this.previewCtx = canvas ? canvas.getContext('2d') : null;
+  }
+
+  private setLabel(label: string): void {
+    if (this.lastLabel !== label) {
+      this.lastLabel = label;
+      this.callbacks.onDetectedLabel?.(label);
+    }
   }
 
   async start(): Promise<boolean> {
@@ -113,42 +137,93 @@ export class GestureEngine {
 
       const { FilesetResolver, HandLandmarker } = await import('@mediapipe/tasks-vision');
       const vision = await FilesetResolver.forVisionTasks(VISION_WASM_URL);
-      this.landmarker = await HandLandmarker.createFromOptions(vision, {
-        baseOptions: {
-          modelAssetPath: HAND_MODEL_URL,
-          delegate: 'GPU',
-        },
-        runningMode: 'VIDEO',
-        numHands: 2,
-        minHandDetectionConfidence: 0.55,
-        minHandPresenceConfidence: 0.55,
-        minTrackingConfidence: 0.5,
-      });
+
+      // Try GPU delegate first; fall back cleanly to CPU if WebGL delegate fails on laptop drivers
+      try {
+        this.landmarker = await HandLandmarker.createFromOptions(vision, {
+          baseOptions: { modelAssetPath: HAND_MODEL_URL, delegate: 'GPU' },
+          runningMode: 'VIDEO',
+          numHands: 2,
+          minHandDetectionConfidence: 0.45,
+          minHandPresenceConfidence: 0.45,
+          minTrackingConfidence: 0.45,
+        });
+      } catch (gpuErr) {
+        console.warn('[NOVA] MediaPipe GPU delegate unavailable, falling back to CPU:', gpuErr);
+        this.landmarker = await HandLandmarker.createFromOptions(vision, {
+          baseOptions: { modelAssetPath: HAND_MODEL_URL, delegate: 'CPU' },
+          runningMode: 'VIDEO',
+          numHands: 2,
+          minHandDetectionConfidence: 0.45,
+          minHandPresenceConfidence: 0.45,
+          minTrackingConfidence: 0.45,
+        });
+      }
 
       this.active = true;
       this.lastInferMs = 0;
+      this.setLabel('Tracking…');
       this.callbacks.onStatus?.(true, 'Gestures Active');
       this.tick();
       return true;
     } catch (err) {
       this.stop();
       const msg = err instanceof Error ? err.message : 'Failed to start hand gestures';
-      this.callbacks.onStatus?.(false, 'Gestures Off', msg);
+      console.error('[NOVA] GestureEngine failed to initialize:', msg);
+      this.callbacks.onStatus?.(false, 'Gestures Error', msg);
       return false;
     }
+  }
+
+  private drawPreview(hands: Landmark[][]): void {
+    if (!this.previewCanvas || !this.previewCtx || !this.video) return;
+    const ctx = this.previewCtx;
+    const w = this.previewCanvas.width;
+    const h = this.previewCanvas.height;
+
+    ctx.save();
+    ctx.clearRect(0, 0, w, h);
+    // Draw mirrored webcam frame
+    ctx.translate(w, 0);
+    ctx.scale(-1, 1);
+    ctx.drawImage(this.video, 0, 0, w, h);
+
+    // Draw cyan skeleton + emerald landmark dots
+    for (const lm of hands) {
+      ctx.strokeStyle = 'rgba(72, 232, 255, 0.85)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      for (const [a, b] of HAND_CONNECTIONS) {
+        const pa = lm[a];
+        const pb = lm[b];
+        if (!pa || !pb) continue;
+        ctx.moveTo(pa.x * w, pa.y * h);
+        ctx.lineTo(pb.x * w, pb.y * h);
+      }
+      ctx.stroke();
+
+      ctx.fillStyle = '#34f5b5';
+      for (const p of lm) {
+        ctx.beginPath();
+        ctx.arc(p.x * w, p.y * h, 1.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
   }
 
   private tick = (): void => {
     if (!this.active || !this.video || !this.canvas || !this.ctx2d || !this.landmarker) return;
 
     const nowMs = performance.now();
-    // Decouple inference to ~18 FPS (55ms interval) so Three.js stays silky smooth
-    if (!document.hidden && this.video.readyState >= 2 && nowMs - this.lastInferMs >= 55) {
+    if (!document.hidden && this.video.readyState >= 2 && nowMs - this.lastInferMs >= 50) {
       this.lastInferMs = nowMs;
       this.ctx2d.drawImage(this.video, 0, 0, 320, 240);
       try {
         const result = this.landmarker.detectForVideo(this.canvas, nowMs);
-        this.processLandmarks(result.landmarks ?? [], nowMs);
+        const hands = result.landmarks ?? [];
+        this.drawPreview(hands);
+        this.processLandmarks(hands, nowMs);
       } catch {
         // Skip occasional dropped frame without tearing down camera
       }
@@ -166,6 +241,7 @@ export class GestureEngine {
       this.prevSpread = null;
       this.palmHoldStartMs = 0;
       this.palmStopFired = false;
+      this.setLabel('No hand');
       if (this.pinching) {
         this.pinching = false;
         this.callbacks.onGesture({ type: 'grab', active: false, x: 0, y: 0 });
@@ -173,14 +249,15 @@ export class GestureEngine {
       return;
     }
 
-    // Gesture 2: Two-Hand Spread / Pinch -> Zoom
+    // Gesture: 2-Hand Spread / Pinch -> Zoom hologram directly
     if (hands.length >= 2) {
       const spreadRaw = dist2D(hands[0][9], hands[1][9]);
       const spread = this.fSpread.filter(spreadRaw, tSec);
+      this.setLabel('2-Hand Zoom');
       if (this.prevSpread !== null) {
         const delta = spread - this.prevSpread;
-        if (Math.abs(delta) > 0.004) {
-          this.callbacks.onGesture({ type: 'zoom', delta: delta * 5.2 });
+        if (Math.abs(delta) > 0.003) {
+          this.callbacks.onGesture({ type: 'zoom', delta: delta * 7.5 });
         }
       }
       this.prevSpread = spread;
@@ -189,7 +266,6 @@ export class GestureEngine {
     this.prevSpread = null;
 
     const lm = hands[0];
-    // Mirror X for natural selfie interaction
     const rawX = 1 - lm[9].x;
     const rawY = lm[9].y;
     const x = this.fx.filter(rawX, tSec);
@@ -198,10 +274,17 @@ export class GestureEngine {
     const openPalm = isOpenPalm(lm);
     const pinchDist = dist2D(lm[4], lm[8]);
 
-    // Gesture 5: Index + Thumb Pinch -> Grab & move hologram core
-    if (pinchDist < 0.045) {
+    // Gesture: Index + Thumb Pinch -> Pinch Rotate + gentle grab
+    if (pinchDist < 0.055) {
       this.pinching = true;
-      this.callbacks.onGesture({ type: 'grab', active: true, x: (x - 0.5) * 2.8, y: -(y - 0.5) * 2.0 });
+      this.setLabel('Pinch Rotate');
+      if (this.prevX !== null && this.prevY !== null) {
+        const dx = x - this.prevX;
+        const dy = y - this.prevY;
+        if (Math.abs(dx) > 0.0015 || Math.abs(dy) > 0.0015) {
+          this.callbacks.onGesture({ type: 'orbit', dx: dx * 5.2, dy: dy * 3.8 });
+        }
+      }
       this.prevX = x;
       this.prevY = y;
       return;
@@ -216,13 +299,14 @@ export class GestureEngine {
       const dy = y - this.prevY;
       const absDx = Math.abs(dx);
 
-      // Gesture 4: Quick Horizontal Swipe
+      // Gesture: Quick Horizontal Swipe -> Switch form
       if (absDx > 0.14 && Math.abs(dy) < 0.09 && nowMs - this.lastSwipeMs > 850) {
         this.lastSwipeMs = nowMs;
+        this.setLabel(dx > 0 ? 'Swipe Right' : 'Swipe Left');
         this.callbacks.onGesture({ type: 'swipe', direction: dx > 0 ? 'right' : 'left' });
       }
 
-      // Gesture 6: Quick Lateral Wave Wake (2 direction reversals inside 950ms)
+      // Gesture: Quick Lateral Wave -> Wake
       if (absDx > 0.045) {
         const dir = dx > 0 ? 1 : -1;
         if (nowMs - this.waveWindowStartMs > 950) {
@@ -235,18 +319,20 @@ export class GestureEngine {
           if (this.waveReversals >= 2 && nowMs - this.lastWaveMs > 1800) {
             this.lastWaveMs = nowMs;
             this.waveReversals = 0;
+            this.setLabel('Wave Wake');
             this.callbacks.onGesture({ type: 'wave' });
           }
         }
       }
 
-      // Gesture 3: Raised Open Palm hold >= 300ms -> Stop / Interrupt
-      const isStill = Math.hypot(dx, dy) < 0.025;
-      if (openPalm && isStill && y < 0.62) {
+      // Gesture: Raised Open Palm hold >= 300ms -> Stop / Interrupt
+      const isStill = Math.hypot(dx, dy) < 0.022;
+      if (openPalm && isStill && y < 0.65) {
         if (this.palmHoldStartMs === 0) {
           this.palmHoldStartMs = nowMs;
         } else if (!this.palmStopFired && nowMs - this.palmHoldStartMs >= 300) {
           this.palmStopFired = true;
+          this.setLabel('Palm Stop');
           this.callbacks.onGesture({ type: 'stop' });
         }
       } else {
@@ -254,9 +340,16 @@ export class GestureEngine {
         this.palmStopFired = false;
       }
 
-      // Gesture 1: 1-Hand Open Move -> Orbit Hologram
-      if (openPalm && (Math.abs(dx) > 0.0025 || Math.abs(dy) > 0.0025)) {
-        this.callbacks.onGesture({ type: 'orbit', dx: dx * 3.8, dy: dy * 2.8 });
+      // Gesture: 1-Hand Move -> Translate + gentle orbit
+      if (openPalm && !isStill) {
+        this.setLabel('Move');
+        this.callbacks.onGesture({
+          type: 'grab',
+          active: true,
+          x: (x - 0.5) * 2.6,
+          y: -(y - 0.5) * 1.8,
+        });
+        this.callbacks.onGesture({ type: 'orbit', dx: dx * 2.6, dy: dy * 1.8 });
       }
     }
 
@@ -283,6 +376,7 @@ export class GestureEngine {
     this.prevX = null;
     this.prevY = null;
     this.prevSpread = null;
+    this.setLabel('Off');
     this.callbacks.onStatus?.(false, 'Gestures Off');
   }
 }
