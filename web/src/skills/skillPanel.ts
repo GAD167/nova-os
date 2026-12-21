@@ -14,12 +14,41 @@ function esc(raw: string): string {
     .replace(/"/g, '&quot;');
 }
 
+export interface CompanionAdapterSkill {
+  name: string;
+  description: string;
+  entry_point: string;
+  function: string;
+  parameters?: Record<string, unknown>;
+  enabled: boolean;
+}
+
 export interface SkillPanelState {
   urlInput: string;
   status: string;
   report: SkillAuditReport | null;
   comparison: SkillComparison | null;
   registry: RegisteredSkill[];
+  adapterSkills: CompanionAdapterSkill[];
+  adapterLoaded: boolean;
+  adapterLoading: boolean;
+  adapterStatus: string;
+  adapterError: string;
+  summarizeInput: string;
+  summarizeRunning: boolean;
+  summarizeOutput: string;
+  summarizeMeta: string;
+  summarizeIsError: boolean;
+}
+
+export function getCompanionSkillsBaseUrl(): string {
+  if (typeof window !== 'undefined') {
+    const { hostname, port } = window.location;
+    if ((hostname === '127.0.0.1' || hostname === 'localhost') && port === '8765') {
+      return '';
+    }
+  }
+  return 'http://127.0.0.1:8765';
 }
 
 export function createSkillPanelState(): SkillPanelState {
@@ -29,7 +58,51 @@ export function createSkillPanelState(): SkillPanelState {
     report: null,
     comparison: null,
     registry: loadSkillsRegistry(),
+    adapterSkills: [],
+    adapterLoaded: false,
+    adapterLoading: false,
+    adapterStatus: '',
+    adapterError: '',
+    summarizeInput: '',
+    summarizeRunning: false,
+    summarizeOutput: '',
+    summarizeMeta: '',
+    summarizeIsError: false,
   };
+}
+
+async function fetchAdapterSkills(
+  state: SkillPanelState,
+  rerender: () => void,
+  onNotify: (msg: string, isError?: boolean) => void,
+): Promise<void> {
+  if (state.adapterLoading) return;
+  state.adapterLoading = true;
+  state.adapterError = '';
+  state.adapterStatus = 'Loading skills from companion-win…';
+  rerender();
+  try {
+    const base = getCompanionSkillsBaseUrl();
+    const res = await fetch(`${base}/skills`);
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}: ${await res.text().catch(() => res.statusText)}`);
+    }
+    const json = (await res.json()) as { skills?: CompanionAdapterSkill[] };
+    state.adapterSkills = Array.isArray(json.skills) ? json.skills : [];
+    state.adapterLoaded = true;
+    state.adapterStatus = `Connected · ${state.adapterSkills.length} skill(s)`;
+  } catch (err) {
+    state.adapterLoaded = true;
+    state.adapterError =
+      err instanceof Error
+        ? `Could not reach companion-win /skills (${err.message}). Start start-nova.bat or server.py on 127.0.0.1:8765.`
+        : 'Could not reach companion-win /skills.';
+    state.adapterStatus = '';
+    onNotify(state.adapterError, true);
+  } finally {
+    state.adapterLoading = false;
+    rerender();
+  }
 }
 
 export function renderSkillsPanel(
@@ -131,7 +204,87 @@ export function renderSkillsPanel(
     )
     .join('');
 
+  if (!state.adapterLoaded && !state.adapterLoading) {
+    void fetchAdapterSkills(state, rerender, onNotify);
+  }
+
+  const summarizeSkill = state.adapterSkills.find((s) => s.name === 'screen_summarize');
+  const summarizeEnabled = Boolean(summarizeSkill?.enabled);
+
+  const adapterRowsHtml = state.adapterSkills.length
+    ? state.adapterSkills
+        .map(
+          (s) => `
+          <div class="part-row" style="cursor:default;align-items:center;gap:10px;padding:8px 10px">
+            <div style="flex:1;min-width:0">
+              <div style="display:flex;align-items:center;gap:6px">
+                <strong style="font-size:12.5px">${esc(s.name)}</strong>
+                <span class="pill-badge" style="font-size:10px;padding:1px 6px;${
+                  s.enabled
+                    ? 'color:#34f5b5;border-color:rgba(52,245,181,0.45);background:rgba(52,245,181,0.12)'
+                    : 'color:#ffb3c0;border-color:rgba(255,91,118,0.45);background:rgba(255,91,118,0.12)'
+                }">${s.enabled ? 'ON' : 'OFF'}</span>
+              </div>
+              <div class="muted-note" style="font-size:11px;margin-top:2px">${esc(s.description)}</div>
+            </div>
+            <label class="nova-switch" title="Toggle ${esc(s.name)}">
+              <input type="checkbox" class="sk-adapter-toggle" data-skill="${esc(s.name)}" ${s.enabled ? 'checked' : ''} />
+              <span class="nova-switch-track"></span>
+            </label>
+          </div>
+        `,
+        )
+        .join('')
+    : `<div class="muted-note">${state.adapterLoading ? 'Loading…' : 'No adapter skills returned yet.'}</div>`;
+
+  const summarizeResultHtml =
+    state.summarizeOutput || state.summarizeMeta
+      ? `
+      <div id="sk-adapter-result" style="margin-top:6px;padding:10px;border-radius:10px;background:${
+        state.summarizeIsError ? 'rgba(255,91,118,0.10)' : 'rgba(52,245,181,0.08)'
+      };border:1px solid ${
+        state.summarizeIsError ? 'rgba(255,91,118,0.38)' : 'rgba(52,245,181,0.32)'
+      }">
+        ${state.summarizeMeta ? `<div class="muted-note" style="font-size:10.5px;margin-bottom:4px">${esc(state.summarizeMeta)}</div>` : ''}
+        <div style="font-size:12.5px;line-height:1.45;white-space:pre-wrap;color:var(--text)">${esc(state.summarizeOutput)}</div>
+      </div>
+    `
+      : '';
+
+  const adapterSectionHtml = `
+    <div class="card">
+      <div class="row-between">
+        <span class="card-title">Skills (companion-win)</span>
+        <button class="btn" id="sk-adapter-refresh" style="padding:4px 10px;font-size:11px" ${state.adapterLoading ? 'disabled' : ''}>
+          ${state.adapterLoading ? 'Loading…' : 'Refresh'}
+        </button>
+      </div>
+      ${state.adapterStatus ? `<div class="muted-note" style="font-size:11px">${esc(state.adapterStatus)}</div>` : ''}
+      ${state.adapterError ? `<div class="muted-note" style="color:#ff99aa;font-size:11px">${esc(state.adapterError)}</div>` : ''}
+      <div id="sk-adapter-list" style="display:flex;flex-direction:column;gap:6px;margin-top:4px">${adapterRowsHtml}</div>
+    </div>
+
+    <div class="card">
+      <div class="row-between">
+        <span class="card-title">Test: screen_summarize</span>
+        <span class="muted-note" style="font-size:11px">${
+          summarizeSkill ? (summarizeEnabled ? 'Ready' : 'Disabled — toggle ON above') : 'Not loaded'
+        }</span>
+      </div>
+      <label class="field">Paste any text to summarize
+        <textarea id="sk-adapter-text" rows="4" placeholder="Paste screen text, notes, or a paragraph here…">${esc(state.summarizeInput)}</textarea>
+      </label>
+      <div class="row">
+        <button class="btn primary" id="sk-adapter-run" ${!summarizeEnabled || state.summarizeRunning ? 'disabled' : ''}>
+          ${state.summarizeRunning ? 'Summarizing…' : 'Summarize'}
+        </button>
+      </div>
+      ${summarizeResultHtml}
+    </div>
+  `;
+
   container.innerHTML = `
+    ${adapterSectionHtml}
     <div class="card">
       <div class="card-title">GitHub Repo &amp; .ZIP Skill Importer</div>
       <div class="muted-note">Read-only static audit runs directly in your browser (zero execution). Paste a GitHub URL or upload a downloaded <code>.zip</code>.</div>
@@ -156,6 +309,107 @@ export function renderSkillsPanel(
       <div style="display:flex;flex-direction:column;gap:5px;margin-top:6px">${registryHtml}</div>
     </details>
   `;
+
+  container.querySelector('#sk-adapter-refresh')?.addEventListener('click', () => {
+    void fetchAdapterSkills(state, rerender, onNotify);
+  });
+
+  container.querySelectorAll<HTMLInputElement>('.sk-adapter-toggle').forEach((checkbox) => {
+    checkbox.addEventListener('change', async () => {
+      const name = checkbox.dataset.skill ?? '';
+      const desired = checkbox.checked;
+      checkbox.disabled = true;
+      try {
+        const base = getCompanionSkillsBaseUrl();
+        const res = await fetch(`${base}/skills/toggle`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name, enabled: desired }),
+        });
+        if (!res.ok) {
+          throw new Error(`HTTP ${res.status}: ${await res.text().catch(() => res.statusText)}`);
+        }
+        const json = (await res.json()) as { skill?: CompanionAdapterSkill };
+        if (json.skill) {
+          state.adapterSkills = state.adapterSkills.map((s) => (s.name === name ? json.skill! : s));
+        }
+        const msg = `${name} turned ${desired ? 'ON' : 'OFF'}.`;
+        state.adapterStatus = msg;
+        onNotify(msg, false);
+      } catch (err) {
+        checkbox.checked = !desired;
+        const msg = err instanceof Error ? err.message : 'Toggle failed';
+        state.adapterError = msg;
+        onNotify(msg, true);
+      }
+      rerender();
+    });
+  });
+
+  const textEl = container.querySelector<HTMLTextAreaElement>('#sk-adapter-text');
+  textEl?.addEventListener('input', () => {
+    state.summarizeInput = textEl.value;
+  });
+
+  container.querySelector('#sk-adapter-run')?.addEventListener('click', async () => {
+    const text = (container.querySelector<HTMLTextAreaElement>('#sk-adapter-text')?.value ?? state.summarizeInput).trim();
+    state.summarizeInput = container.querySelector<HTMLTextAreaElement>('#sk-adapter-text')?.value ?? state.summarizeInput;
+    if (!text) {
+      state.summarizeIsError = true;
+      state.summarizeMeta = 'Input needed';
+      state.summarizeOutput = 'Paste some text first, then click Summarize.';
+      rerender();
+      return;
+    }
+    state.summarizeRunning = true;
+    state.summarizeIsError = false;
+    state.summarizeMeta = 'Running screen_summarize…';
+    state.summarizeOutput = '';
+    rerender();
+    try {
+      const base = getCompanionSkillsBaseUrl();
+      const res = await fetch(`${base}/skills/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'screen_summarize', params: { text_or_prompt: text } }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        detail?: string;
+        result?: {
+          ok?: boolean;
+          used_llm?: boolean;
+          provider?: string;
+          model?: string;
+          summary?: string;
+          error?: string;
+          fallback_excerpt?: string;
+        };
+      };
+      if (!res.ok) {
+        throw new Error(json.detail || `HTTP ${res.status}`);
+      }
+      const result = json.result ?? {};
+      if (result.ok && result.summary) {
+        state.summarizeIsError = false;
+        state.summarizeMeta = `Done via ${result.provider ?? 'LLM'}${result.model ? ` · ${result.model}` : ''}`;
+        state.summarizeOutput = result.summary;
+      } else {
+        state.summarizeIsError = true;
+        state.summarizeMeta = result.used_llm ? `${result.provider ?? 'LLM'} error` : 'No LLM API key in companion-win env';
+        state.summarizeOutput = [
+          result.error || result.summary || 'Skill returned no summary.',
+          result.fallback_excerpt ? `\nExcerpt: ${result.fallback_excerpt}` : '',
+        ].join('');
+      }
+    } catch (err) {
+      state.summarizeIsError = true;
+      state.summarizeMeta = 'Request failed';
+      state.summarizeOutput = err instanceof Error ? err.message : 'Could not execute screen_summarize.';
+    } finally {
+      state.summarizeRunning = false;
+      rerender();
+    }
+  });
 
   container.querySelector('#sk-analyze-url')?.addEventListener('click', async () => {
     const url = container.querySelector<HTMLInputElement>('#sk-url')?.value.trim() ?? '';
