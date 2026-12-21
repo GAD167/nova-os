@@ -403,10 +403,16 @@ export function auditExtractedFiles(
   const { diskMb, ramTier, requiresGpu, offlineCapable } = estimateFootprint(deps, totalSizeKb);
   const learned = extractLearnedCapabilities(files, readme);
 
-  const firstParagraph = readme
+  const sanitizedReadme = readme
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)/g, ' ')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1');
+  const firstParagraph = sanitizedReadme
     .split(/\r?\n\s*\r?\n/)
-    .map((p) => p.replace(/^#+\s*/gm, '').replace(/[`*_]/g, '').trim())
-    .find((p) => p.length > 20);
+    .map((p) => p.replace(/^#+\s*/gm, '').replace(/[`*_]/g, '').replace(/\s+/g, ' ').trim())
+    .find((p) => p.length > 20 && !/^https?:\/\//.test(p));
 
   return {
     id: normalizeSlug(name),

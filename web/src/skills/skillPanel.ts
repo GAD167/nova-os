@@ -10,6 +10,27 @@ function esc(raw: string): string {
     .replace(/"/g, '&quot;');
 }
 
+function stripHtml(raw: string): string {
+  return raw
+    .replace(/<!--[\s\S]*?-->/g, ' ')
+    .replace(/\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)/g, ' ')
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export interface EvolutionPrecheck {
+  ok: boolean;
+  repo_name: string;
+  size_mb?: number;
+  primary_language?: string;
+  weight_class?: 'lightweight' | 'medium' | 'heavy';
+  recommended_mode?: string;
+  description?: string;
+  error?: string;
+}
+
 export interface CompanionAdapterSkill {
   name: string;
   description: string;
@@ -23,6 +44,11 @@ export interface CompanionAdapterSkill {
 export interface EvolutionBlueprintItem {
   module: string;
   capability: string;
+  kind?: string;
+  target_file?: string;
+  status?: 'extractable' | 'heavy_skip';
+  reason?: string;
+  heavy_deps?: string[];
   approach: string;
 }
 
@@ -82,9 +108,12 @@ export interface EvolutionPrepareResult {
 export interface SkillPanelState {
   urlInput: string;
   status: string;
+  prechecking: boolean;
+  precheck: EvolutionPrecheck | null;
   analyzing: boolean;
   evoReport: EvolutionReport | null;
   evoPrepare: EvolutionPrepareResult | null;
+  cherryPickingSkill: string | null;
   preparing: boolean;
   approving: boolean;
   showBlueprint: boolean;
@@ -160,9 +189,12 @@ export function createSkillPanelState(): SkillPanelState {
   return {
     urlInput: '',
     status: '',
+    prechecking: false,
+    precheck: null,
     analyzing: false,
     evoReport: null,
     evoPrepare: null,
+    cherryPickingSkill: null,
     preparing: false,
     approving: false,
     showBlueprint: false,
@@ -300,28 +332,55 @@ export function renderSkillsPanel(
         const sandboxReady = Boolean(prep && prep.slug === rep.slug && prep.sandbox_passed);
         const blueprintHtml =
           isTier3 && state.showBlueprint
-            ? `<div style="margin-top:8px;display:flex;flex-direction:column;gap:5px">
-                <div class="muted-note" style="font-size:11px;color:#d8b4fe"><strong>Modular Feature Blueprint (${rep.feature_blueprint.length}):</strong></div>
+            ? `<div style="margin-top:8px;display:flex;flex-direction:column;gap:6px">
+                <div class="muted-note" style="font-size:11px;color:#d8b4fe"><strong>Selective Cherry-Pick Blueprint (${rep.feature_blueprint.length}):</strong></div>
                 ${rep.feature_blueprint
-                  .map(
-                    (bp) =>
-                      `<div style="padding:7px 9px;border-radius:8px;background:rgba(139,92,246,0.10);border:1px solid rgba(167,139,250,0.3);font-size:11px">
-                        <div><strong style="color:#ede9fe">${esc(bp.capability)}</strong> <span class="muted-note">→ <code>skills/${esc(bp.module)}/adapter.py</code></span></div>
-                        <div class="muted-note" style="font-size:10.5px;margin-top:2px">${esc(bp.approach)}</div>
-                      </div>`,
-                  )
+                  .map((bp) => {
+                    const isHeavy = bp.status === 'heavy_skip';
+                    const isBusy = state.cherryPickingSkill === bp.capability;
+                    return `<div style="padding:7px 9px;border-radius:8px;background:${
+                      isHeavy ? 'rgba(255,91,118,0.08)' : 'rgba(139,92,246,0.10)'
+                    };border:1px solid ${
+                      isHeavy ? 'rgba(255,91,118,0.34)' : 'rgba(167,139,250,0.32)'
+                    };font-size:11px">
+                      <div class="row-between" style="gap:6px;flex-wrap:wrap">
+                        <strong style="color:#ede9fe">${esc(bp.capability)}</strong>
+                        <span class="pill-badge" style="font-size:9.5px;padding:1px 6px;${
+                          isHeavy
+                            ? 'color:#ff99aa;border-color:rgba(255,91,118,0.5);background:rgba(255,91,118,0.14)'
+                            : 'color:#34f5b5;border-color:rgba(52,245,181,0.45);background:rgba(52,245,181,0.12)'
+                        }">${isHeavy ? 'Heavy (Skip)' : 'Extractable'}</span>
+                      </div>
+                      ${bp.target_file ? `<div class="muted-note" style="font-size:10px;margin-top:2px">File: <code>${esc(bp.target_file)}</code></div>` : ''}
+                      <div class="muted-note" style="font-size:10.5px;margin-top:2px">${esc(bp.reason || bp.approach)}</div>
+                      ${
+                        !isHeavy && bp.target_file && rep.source === 'github'
+                          ? `<button class="btn primary sk-cherry-btn" data-skill-name="${esc(bp.capability)}" data-target-file="${esc(bp.target_file)}" style="margin-top:5px;padding:3px 9px;font-size:10.5px" ${isBusy ? 'disabled' : ''}>
+                               ${isBusy ? 'Extracting + Testing…' : 'Learn This Skill'}
+                             </button>`
+                          : ''
+                      }
+                    </div>`;
+                  })
                   .join('')}
               </div>`
             : '';
 
+        const cherryApproveHtml =
+          isTier3 && prep && prep.sandbox_passed
+            ? `<button class="btn primary" id="sk-evo-approve" ${state.approving ? 'disabled' : ''}>
+                 ${state.approving ? 'Installing…' : `Approve & Install (${esc(prep.slug)})`}
+               </button>`
+            : '';
+
         const sandboxHtml =
-          prep && prep.slug === rep.slug
+          prep && (prep.slug === rep.slug || isTier3)
             ? `<div style="margin-top:6px;padding:8px 10px;border-radius:9px;background:${
                 prep.sandbox_passed ? 'rgba(52,245,181,0.09)' : 'rgba(255,91,118,0.11)'
               };border:1px solid ${
                 prep.sandbox_passed ? 'rgba(52,245,181,0.35)' : 'rgba(255,91,118,0.4)'
               };font-size:11px">
-                <div><strong>10s Sandbox Test: ${prep.sandbox_passed ? 'PASSED' : prep.timed_out ? 'TIMED OUT' : 'FAILED'}</strong> · ${prep.duration_ms} ms · ${esc(prep.generator)}</div>
+                <div><strong>10s Sandbox Test (${esc(prep.slug)}): ${prep.sandbox_passed ? 'PASSED' : prep.timed_out ? 'TIMED OUT' : 'FAILED'}</strong> · ${prep.duration_ms} ms · ${esc(prep.generator)}</div>
                 ${prep.error ? `<div style="color:#ffb3c0;margin-top:3px">${esc(prep.error)}</div>` : ''}
                 ${prep.diff_preview ? `<details style="margin-top:5px"><summary style="cursor:pointer;color:var(--cyan)">Preview Adapter Diff</summary><pre style="max-height:140px;overflow:auto;font-size:10px;margin:4px 0 0;white-space:pre-wrap;color:#dbeafe">${esc(prep.diff_preview)}</pre></details>` : ''}
               </div>`
@@ -330,7 +389,8 @@ export function renderSkillsPanel(
         const actionHtml = isTier3
           ? `<button class="btn" id="sk-evo-blueprint" style="border-color:rgba(167,139,250,0.55);color:#ddd6fe">
                ${state.showBlueprint ? 'Hide Feature Blueprint' : 'View Feature Blueprint'}
-             </button>`
+             </button>
+             ${cherryApproveHtml}`
           : rep.blocked_auto_install
             ? `<span class="muted-note" style="color:#ffb3c0;font-size:11px">Auto-install blocked: ${esc(rep.block_reasons.join(' · '))}</span>`
             : `<button class="btn" id="sk-evo-prepare" ${state.preparing ? 'disabled' : ''}>
@@ -354,7 +414,7 @@ export function renderSkillsPanel(
                 <span class="pill-badge" style="${runnableBadgeStyle(rep.runnable_status)}">${esc(rep.runnable_status)}</span>
               </div>
             </div>
-            <div class="muted-note" style="color:var(--text);font-size:11.5px">${esc(rep.summary)}</div>
+            <div class="muted-note" style="color:var(--text);font-size:11.5px">${esc(stripHtml(rep.summary))}</div>
             <div class="muted-note" style="font-size:10.5px">${esc(rep.tier_reason)}</div>
             <div class="row-between muted-note" style="font-size:10.5px;flex-wrap:wrap">
               <span>Category: <strong>${esc(rep.category)}</strong></span>
@@ -431,7 +491,7 @@ export function renderSkillsPanel(
                 <button class="btn" id="sk-close-inspector" style="padding:2px 7px;font-size:10.5px">✕</button>
               </div>
             </div>
-            ${selectedPlugin.description ? `<div class="muted-note" style="color:var(--text);font-size:11px">${esc(selectedPlugin.description)}</div>` : ''}
+            ${selectedPlugin.description ? `<div class="muted-note" style="color:var(--text);font-size:11px">${esc(stripHtml(selectedPlugin.description))}</div>` : ''}
             <div class="muted-note" style="font-size:10.5px">Entry: <code>${esc(selectedPlugin.entry_point)}</code> · Category: <strong>${esc(selectedPlugin.category)}</strong></div>
             <div class="muted-note" style="font-size:10.5px"><strong>Tools:</strong>${renderChipList(selectedPlugin.extracted_tools ?? [], 'None recorded')}</div>
             <div class="muted-note" style="font-size:10.5px"><strong>Functions:</strong>${renderChipList(selectedPlugin.extracted_functions ?? [], 'None recorded')}</div>
@@ -470,6 +530,25 @@ export function renderSkillsPanel(
         </div>`
       : '';
 
+  const precheckBadgeHtml = state.precheck
+    ? state.precheck.ok
+      ? (() => {
+          const wc = state.precheck.weight_class ?? 'lightweight';
+          const style =
+            wc === 'heavy'
+              ? 'color:#ff99aa;border-color:rgba(255,91,118,0.5);background:rgba(255,91,118,0.14)'
+              : wc === 'medium'
+                ? 'color:#ffe09c;border-color:rgba(255,188,59,0.5);background:rgba(255,188,59,0.14)'
+                : 'color:#34f5b5;border-color:rgba(52,245,181,0.45);background:rgba(52,245,181,0.12)';
+          const label = wc === 'heavy' ? 'Heavy' : wc === 'medium' ? 'Medium' : 'Lightweight';
+          return `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:4px">
+            <span class="pill-badge" style="font-size:10px;padding:2px 7px;${style}">${label} · ${state.precheck.size_mb ?? 0} MB</span>
+            <span class="muted-note" style="font-size:10.5px">${esc(state.precheck.primary_language ?? '')} · ${esc(state.precheck.recommended_mode ?? '')}</span>
+          </div>`;
+        })()
+      : `<div class="muted-note" style="font-size:10.5px;color:#ffe09c;margin-top:3px">${esc(state.precheck.error ?? 'Pre-check unavailable.')}</div>`
+    : '';
+
   container.innerHTML = `
     <div class="card">
       <div class="card-title">Skill Lab — Analyze &amp; Evolve</div>
@@ -477,12 +556,14 @@ export function renderSkillsPanel(
       <label class="field">GitHub Repo URL (or pick a .ZIP)
         <input id="sk-url" type="url" value="${esc(state.urlInput)}" placeholder="https://github.com/owner/repo" />
       </label>
-      <div class="row" style="gap:6px">
+      <div class="row" style="gap:6px;flex-wrap:wrap">
+        <button class="btn" id="sk-precheck-btn" ${state.prechecking ? 'disabled' : ''}>${state.prechecking ? 'Checking…' : 'Pre-Check'}</button>
         <button class="btn primary" id="sk-analyze-btn" ${state.analyzing ? 'disabled' : ''}>${state.analyzing ? 'Analyzing…' : 'Analyze'}</button>
         <label class="btn" style="cursor:pointer">Upload .ZIP
           <input id="sk-file-zip" type="file" accept=".zip" style="display:none" />
         </label>
       </div>
+      ${precheckBadgeHtml}
       ${state.status ? `<div class="muted-note" style="font-size:11px">${esc(state.status)}</div>` : ''}
     </div>
     ${evoCardHtml}
@@ -568,6 +649,41 @@ export function renderSkillsPanel(
     return evo;
   };
 
+  const runPrecheck = async (url: string) => {
+    state.prechecking = true;
+    rerender();
+    try {
+      const base = getCompanionSkillsBaseUrl();
+      const res = await fetch(`${base}/skills/evolution/precheck`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ github_url: url }),
+      });
+      const json = (await res.json().catch(() => ({}))) as EvolutionPrecheck & { detail?: string };
+      if (!res.ok) {
+        state.precheck = { ok: false, repo_name: '', error: json.detail || `Pre-check HTTP ${res.status}` };
+      } else {
+        state.precheck = json;
+      }
+    } catch {
+      state.precheck = { ok: false, repo_name: '', error: 'Pre-check unavailable (companion-win offline).' };
+    } finally {
+      state.prechecking = false;
+      rerender();
+    }
+  };
+
+  container.querySelector('#sk-precheck-btn')?.addEventListener('click', () => {
+    const url = (container.querySelector<HTMLInputElement>('#sk-url')?.value ?? '').trim();
+    state.urlInput = url;
+    if (!url) {
+      state.status = 'Paste a GitHub repo URL first.';
+      rerender();
+      return;
+    }
+    void runPrecheck(url);
+  });
+
   container.querySelector('#sk-analyze-btn')?.addEventListener('click', async () => {
     const url = (container.querySelector<HTMLInputElement>('#sk-url')?.value ?? '').trim();
     state.urlInput = url;
@@ -579,8 +695,9 @@ export function renderSkillsPanel(
     state.analyzing = true;
     state.evoPrepare = null;
     state.showBlueprint = false;
-    state.status = 'Running Stage 1 + 2 Evolution scan (zero execution)…';
+    state.status = 'Pre-checking weight & running Stage 1 + 2 scan…';
     rerender();
+    void runPrecheck(url);
     try {
       const base = getCompanionSkillsBaseUrl();
       const res = await fetch(`${base}/skills/evolution/analyze`, {
@@ -646,6 +763,43 @@ export function renderSkillsPanel(
   container.querySelector('#sk-evo-blueprint')?.addEventListener('click', () => {
     state.showBlueprint = !state.showBlueprint;
     rerender();
+  });
+
+  container.querySelectorAll<HTMLButtonElement>('.sk-cherry-btn').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      if (!state.evoReport || state.evoReport.source !== 'github') return;
+      const skillName = btn.dataset.skillName ?? '';
+      const targetFile = btn.dataset.targetFile ?? '';
+      if (!skillName || !targetFile) return;
+      state.cherryPickingSkill = skillName;
+      state.status = `Cherry-picking ${skillName} from ${targetFile} & running 10s sandbox…`;
+      rerender();
+      try {
+        const base = getCompanionSkillsBaseUrl();
+        const res = await fetch(`${base}/skills/evolution/cherry-pick`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            github_url: state.evoReport.source_ref,
+            skill_name: skillName,
+            target_file: targetFile,
+          }),
+        });
+        const json = (await res.json().catch(() => ({}))) as EvolutionPrepareResult & { detail?: string };
+        if (!res.ok) throw new Error(json.detail || `Cherry-pick HTTP ${res.status}`);
+        state.evoPrepare = json;
+        state.status = json.sandbox_passed
+          ? `Cherry-picked "${skillName}" · Sandbox PASSED (${json.duration_ms} ms) — ready to Approve & Install!`
+          : `Cherry-pick sandbox ${json.timed_out ? 'TIMED OUT' : 'FAILED'}: ${json.error ?? 'error'}`;
+        onNotify(state.status, !json.sandbox_passed);
+      } catch (err) {
+        state.status = err instanceof Error ? err.message : 'Cherry-pick failed';
+        onNotify(state.status, true);
+      } finally {
+        state.cherryPickingSkill = null;
+        rerender();
+      }
+    });
   });
 
   container.querySelector('#sk-evo-prepare')?.addEventListener('click', async () => {

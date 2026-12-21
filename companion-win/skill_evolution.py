@@ -116,6 +116,138 @@ _GITHUB_URL_RE = re.compile(
 )
 
 
+def _sanitize_readme_summary(readme_text: str) -> str:
+    """Strips HTML comments, raw tags (<img ...>, etc.), markdown badges/images, and link URLs."""
+    text = re.sub(r"<!--[\s\S]*?-->", " ", readme_text)
+    # Remove markdown linked images [![alt](img)](link) and standalone images ![alt](img)
+    text = re.sub(r"\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)", " ", text)
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)
+    # Remove raw HTML tags (including multiline tags like <img ...>)
+    text = re.sub(r"<[^>]+>", " ", text)
+    # Convert markdown links [label](url) -> label
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
+    for para in re.split(r"\r?\n\s*\r?\n", text):
+        cleaned = re.sub(r"^#+\s*", "", para, flags=re.M)
+        cleaned = re.sub(r"[`*_]", "", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if len(cleaned) > 24 and not re.match(r"^(?:https?://|[-=]{3,})", cleaned):
+            return cleaned[:240]
+    return ""
+
+
+_BOILERPLATE_ROUTE_RE = re.compile(
+    r"(?:^|/)(?:health|healthz|ready|readyz|live|livez|metrics|config|settings|stats|statistics|"
+    r"identity|status|ping|pong|version|info|docs|redoc|openapi|policy|policies|runs|energy|"
+    r"debug|logs|admin|auth|login|logout|token|refresh|tts/health)(?:/|$|\?)",
+    re.I,
+)
+
+
+def _extract_imports_from_source(text: str, suffix: str) -> list[str]:
+    """Extracts top-level imported package names from a Python or JS/TS file."""
+    imports: set[str] = set()
+    if suffix == ".py":
+        try:
+            tree = ast.parse(text)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        imports.add(alias.name.split(".")[0].lower())
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    imports.add(node.module.split(".")[0].lower())
+        except SyntaxError:
+            for m in re.finditer(r"^\s*(?:from|import)\s+([A-Za-z0-9_]+)", text, re.M):
+                imports.add(m.group(1).lower())
+    else:
+        for m in re.finditer(r"(?:import\s+[^'\"]*from\s+|require\()\s*['\"]([^'\"]+)['\"]", text):
+            pkg = m.group(1).split("/")[0].lower()
+            if not pkg.startswith("."):
+                imports.add(pkg)
+    return sorted(imports)
+
+
+def _check_heavy_imports(imports: list[str]) -> list[str]:
+    hits: list[str] = []
+    extra_block = ("nvidia_ml", "pynvml", "nvidia-ml-py", *HEAVY_DEP_BLOCKLIST)
+    for imp in imports:
+        low = imp.lower()
+        for pat in extra_block:
+            if pat in low and imp not in hits:
+                hits.append(imp)
+    return hits
+
+
+def precheck_github_repo(github_url: str) -> dict[str, Any]:
+    """1-second lightweight GitHub REST metadata pre-check (zero .zip download)."""
+    m = _GITHUB_URL_RE.match(github_url.strip())
+    if not m:
+        raise ValueError("Enter a valid GitHub repo URL (e.g. https://github.com/owner/repo).")
+    owner, repo = m.group(1), m.group(2)
+
+    import httpx
+
+    headers = {"Accept": "application/vnd.github+json", "User-Agent": "NOVA-OS-SkillEvolution/1.0"}
+    try:
+        with httpx.Client(timeout=10.0, follow_redirects=True) as client:
+            resp = client.get(f"https://api.github.com/repos/{owner}/{repo}", headers=headers)
+    except httpx.TimeoutException:
+        return {
+            "ok": False,
+            "repo_name": repo,
+            "error": "GitHub metadata pre-check timed out.",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "repo_name": repo,
+            "error": f"GitHub pre-check unavailable: {str(exc)[:140]}",
+        }
+
+    if resp.status_code == 403:
+        return {
+            "ok": False,
+            "repo_name": repo,
+            "error": "GitHub API rate limit reached (HTTP 403). Try again later or upload a .ZIP.",
+        }
+    if resp.status_code == 404:
+        return {
+            "ok": False,
+            "repo_name": repo,
+            "error": f"Repository '{owner}/{repo}' not found or private (HTTP 404).",
+        }
+    if resp.status_code >= 400:
+        return {
+            "ok": False,
+            "repo_name": repo,
+            "error": f"GitHub API HTTP {resp.status_code}.",
+        }
+
+    meta = resp.json()
+    size_kb = float(meta.get("size") or 0)
+    size_mb = round(size_kb / 1024.0, 2)
+    if size_mb < 15.0:
+        weight_class = "lightweight"
+        recommended_mode = "Full Auto-Learn"
+    elif size_mb <= 100.0:
+        weight_class = "medium"
+        recommended_mode = "Full Auto-Learn"
+    else:
+        weight_class = "heavy"
+        recommended_mode = "Selective Cherry-Pick"
+
+    return {
+        "ok": True,
+        "repo_name": str(meta.get("name") or repo),
+        "full_name": str(meta.get("full_name") or f"{owner}/{repo}"),
+        "default_branch": str(meta.get("default_branch") or "main"),
+        "size_mb": size_mb,
+        "primary_language": str(meta.get("language") or "Unknown"),
+        "weight_class": weight_class,
+        "recommended_mode": recommended_mode,
+        "description": _sanitize_readme_summary(str(meta.get("description") or "")),
+    }
+
+
 def _slugify(raw: str) -> str:
     slug = re.sub(r"[^a-z0-9_]+", "_", raw.lower()).strip("_")[:40]
     return slug or "custom_skill"
@@ -414,6 +546,8 @@ def _stage1_static_scan(root_dir: Path, repo_name: str, source: str, source_ref:
     )[:MAX_SCANNED_CODE_FILES]
 
     entry_files: list[str] = []
+    tool_candidates: list[dict[str, Any]] = []
+    seen_candidates: set[str] = set()
     for cf in prioritized_code:
         rel = cf.relative_to(scan_root).as_posix()
         if cf.name.lower() in {"main.py", "app.py", "server.py", "cli.py", "run.py", "index.js", "index.ts", "index.mjs"}:
@@ -432,10 +566,68 @@ def _stage1_static_scan(root_dir: Path, repo_name: str, source: str, source_ref:
                     seen_flags.add(dk)
                     red_flags.append({"severity": sev, "pattern": pat, "file": rel, "detail": detail})
 
+        file_imports = _extract_imports_from_source(text, cf.suffix.lower())
+        heavy_hits = _check_heavy_imports(file_imports)
+        cand_status = "heavy_skip" if heavy_hits else "extractable"
+        cand_reason = f"Imports heavy dep(s): {', '.join(heavy_hits[:4])}" if heavy_hits else "Lightweight standalone candidate"
+
         if cf.suffix.lower() == ".py":
+            f_tools_before = set(tools)
             _parse_python_file_ast(text, rel, functions, tools, commands, env_keys)
+            # Capture real *Tool classes, @tool functions, and non-boilerplate routes with exact target_file
+            for t in sorted(tools - f_tools_before):
+                if t.startswith("class:"):
+                    cname = t.split(":", 1)[1]
+                    if cname not in seen_candidates and (cname.endswith("Tool") or cname.endswith("Skill") or cname.endswith("Helper") or cname.endswith("Client")):
+                        seen_candidates.add(cname)
+                        tool_candidates.append({
+                            "name": cname,
+                            "kind": "tool_class",
+                            "target_file": rel,
+                            "status": cand_status,
+                            "reason": cand_reason,
+                            "heavy_deps": heavy_hits,
+                        })
+                elif t.startswith("tool:"):
+                    tname = t.split(":", 1)[1]
+                    if tname not in seen_candidates:
+                        seen_candidates.add(tname)
+                        tool_candidates.append({
+                            "name": tname,
+                            "kind": "tool_func",
+                            "target_file": rel,
+                            "status": cand_status,
+                            "reason": cand_reason,
+                            "heavy_deps": heavy_hits,
+                        })
+                elif " /" in t:
+                    route_path = t.split(" ", 1)[1]
+                    if not _BOILERPLATE_ROUTE_RE.search(route_path) and t not in seen_candidates:
+                        seen_candidates.add(t)
+                        tool_candidates.append({
+                            "name": t,
+                            "kind": "endpoint",
+                            "target_file": rel,
+                            "status": cand_status,
+                            "reason": cand_reason,
+                            "heavy_deps": heavy_hits,
+                        })
         else:
+            f_tools_before = set(tools)
             _parse_js_file(text, functions, tools, env_keys)
+            for t in sorted(tools - f_tools_before):
+                if t.startswith("class:"):
+                    cname = t.split(":", 1)[1]
+                    if cname not in seen_candidates and (cname.endswith("Tool") or cname.endswith("Skill")):
+                        seen_candidates.add(cname)
+                        tool_candidates.append({
+                            "name": cname,
+                            "kind": "tool_class",
+                            "target_file": rel,
+                            "status": cand_status,
+                            "reason": cand_reason,
+                            "heavy_deps": heavy_hits,
+                        })
 
     dep_list = sorted(deps)[:60]
     rel_paths = [p.relative_to(scan_root).as_posix() for p in all_files[:120]]
@@ -479,15 +671,14 @@ def _stage1_static_scan(root_dir: Path, repo_name: str, source: str, source_ref:
         tier_label = "Tier 1"
         tier_reason = f"Lightweight single-purpose tool ({len(code_files)} code files). Eligible for direct adapter generation."
 
-    summary = ""
-    for para in re.split(r"\r?\n\s*\r?\n", readme_text):
-        cleaned = re.sub(r"^#+\s*", "", para, flags=re.M)
-        cleaned = re.sub(r"[`*_]", "", cleaned).strip()
-        if len(cleaned) > 24:
-            summary = cleaned[:240]
-            break
+    summary = _sanitize_readme_summary(readme_text)
     if not summary:
         summary = f"{tier_label} repo with {len(code_files)} code files, {len(dep_list)} dependencies, category '{category}'."
+
+    # Sort extractable *Tool classes first
+    tool_candidates.sort(
+        key=lambda c: (0 if c["status"] == "extractable" else 1, 0 if c["kind"] in ("tool_class", "tool_func") else 1, c["name"].lower())
+    )
 
     return {
         "id": _plugin_id(repo_name),
@@ -514,6 +705,7 @@ def _stage1_static_scan(root_dir: Path, repo_name: str, source: str, source_ref:
         "extracted_tools": sorted(tools)[:16],
         "extracted_functions": sorted(functions)[:16],
         "extracted_commands": sorted(commands)[:12],
+        "tool_candidates": tool_candidates[:16],
         "red_flags": red_flags[:15],
         "risk_level": risk_level,
         "runnable_status": "Recorded Only",
@@ -521,12 +713,31 @@ def _stage1_static_scan(root_dir: Path, repo_name: str, source: str, source_ref:
 
 
 def _heuristic_stage2_compare(stage1: dict[str, Any], adapter_skills: list[dict[str, Any]], plugin_skills: list[dict[str, Any]]) -> dict[str, Any]:
-    """Deterministic offline comparison against current NOVA skills."""
-    existing_names = {str(s.get("name", "")).lower() for s in adapter_skills + plugin_skills}
-    existing_cats = {str(s.get("category", "")).lower() for s in plugin_skills if s.get("installed")}
+    """Deterministic offline comparison against current NOVA skills (ignores self Recorded Only entries)."""
+    self_id = stage1["id"].lower()
+    self_slug = stage1["slug"].lower()
+
+    # Ignore the repo's own previous "Recorded Only" / non-installed entry so it never self-matches.
+    installed_plugins = [
+        s for s in plugin_skills
+        if not (
+            (str(s.get("id", "")).lower() == self_id or _slugify(str(s.get("name", ""))) == self_slug)
+            and (not s.get("installed") or str(s.get("runnable_status", "")).lower() == "recorded only")
+        )
+    ]
+    existing_names = {str(s.get("name", "")).lower() for s in adapter_skills} | {
+        str(s.get("name", "")).lower() for s in installed_plugins if s.get("installed")
+    }
+    existing_ids = {
+        str(s.get("id", "")).lower() for s in installed_plugins if s.get("installed")
+    }
+    existing_cats = {
+        str(s.get("category", "")).lower() for s in installed_plugins if s.get("installed")
+    }
     existing_caps = {
         str(c).lower()
-        for s in plugin_skills
+        for s in installed_plugins
+        if s.get("installed")
         for c in (s.get("capabilities") or [])
     }
 
@@ -537,10 +748,12 @@ def _heuristic_stage2_compare(stage1: dict[str, Any], adapter_skills: list[dict[
     repo_cat = stage1["category"].lower()
     if repo_cat in existing_cats:
         already_have.append(f"Category '{repo_cat}' already has an installed NOVA module.")
-    if stage1["slug"] in existing_names or stage1["id"] in {str(s.get("id", "")).lower() for s in plugin_skills}:
-        upgrade_candidate.append(f"Existing skill matching '{stage1['name']}' can be upgraded with backup.")
+    if self_slug in existing_names or self_id in existing_ids:
+        upgrade_candidate.append(f"Existing installed skill matching '{stage1['name']}' can be upgraded with backup.")
 
     for t in stage1["extracted_tools"][:8]:
+        if " /" in t and _BOILERPLATE_ROUTE_RE.search(t.split(" ", 1)[1]):
+            continue
         tl = t.lower()
         if any(c in tl for c in existing_caps if len(c) > 3):
             already_have.append(t)
@@ -555,22 +768,43 @@ def _heuristic_stage2_compare(stage1: dict[str, Any], adapter_skills: list[dict[
     if not already_have and repo_cat in ("voice", "coding", "vision", "3d_tool"):
         already_have.append(f"NOVA already includes core {repo_cat} primitives.")
 
-    # Build Feature Blueprint for Tier 3 standalone apps
-    feature_blueprint: list[dict[str, str]] = []
+    # Build filtered Feature Blueprint for Tier 3 standalone apps (no boilerplate admin routes!)
+    feature_blueprint: list[dict[str, Any]] = []
     if stage1["tier"] == "standalone_app":
-        candidates = (stage1["extracted_tools"] + stage1["extracted_commands"] + stage1["extracted_functions"])[:8]
-        for idx, item in enumerate(candidates, start=1):
+        for cand in (stage1.get("tool_candidates") or [])[:12]:
+            clean_mod = _slugify(cand["name"])
             feature_blueprint.append({
-                "module": f"{stage1['slug']}_feat_{idx}",
-                "capability": item,
-                "approach": f"Extract as a lightweight standalone adapter in skills/ (avoid bundling {stage1['name']} runtime).",
+                "module": clean_mod,
+                "capability": cand["name"],
+                "kind": cand["kind"],
+                "target_file": cand["target_file"],
+                "status": cand["status"],
+                "reason": cand["reason"],
+                "heavy_deps": cand.get("heavy_deps") or [],
+                "approach": (
+                    f"Selective cherry-pick from {cand['target_file']} into skills/{clean_mod}/adapter.py."
+                    if cand["status"] == "extractable"
+                    else f"Skipped: {cand['reason']}."
+                ),
             })
         if not feature_blueprint:
-            feature_blueprint.append({
-                "module": f"{stage1['slug']}_bridge",
-                "capability": f"{stage1['category']} workflow",
-                "approach": "Build a thin API/CLI wrapper skill after reviewing the upstream README.",
-            })
+            # Fallback to non-boilerplate extracted tools/functions
+            filtered_items = [
+                x for x in (stage1["extracted_tools"] + stage1["extracted_functions"])
+                if not (" /" in x and _BOILERPLATE_ROUTE_RE.search(x.split(" ", 1)[1]))
+            ][:8]
+            for idx, item in enumerate(filtered_items, start=1):
+                clean_mod = _slugify(f"{stage1['slug']}_{item.replace('()', '')}")
+                feature_blueprint.append({
+                    "module": clean_mod,
+                    "capability": item,
+                    "kind": "utility",
+                    "target_file": (stage1["entry_files"][0] if stage1["entry_files"] else ""),
+                    "status": "extractable",
+                    "reason": "Lightweight candidate",
+                    "heavy_deps": [],
+                    "approach": f"Extract as a lightweight standalone adapter in skills/{clean_mod}/adapter.py.",
+                })
 
     return {
         "used_llm": False,
@@ -923,6 +1157,155 @@ def approve_evolution_candidate(adapter_manager: AdapterManager, slug: str) -> d
         "skill": skill_entry,
         "plugin": updated_plugin,
         "runnable_status": "Ready to Run",
+    }
+
+
+def cherry_pick_skill(
+    adapter_manager: AdapterManager,
+    *,
+    github_url: str,
+    skill_name: str,
+    target_file: str,
+    source_override: str | None = None,
+) -> dict[str, Any]:
+    """
+    Fetches ONLY the specific target file directly from GitHub raw (zero full archive download),
+    checks imports against the heavy blocklist, generates a standalone lightweight adapter.py,
+    and runs the existing 10-second isolated subprocess sandbox test, staging for human approval.
+    """
+    clean_name = skill_name.strip()
+    clean_target = target_file.strip().replace("\\", "/").lstrip("/")
+    if not clean_name:
+        raise ValueError("skill_name is required.")
+    if not clean_target or ".." in clean_target.split("/"):
+        raise ValueError("Invalid target_file path.")
+
+    slug = _slugify(clean_name)
+    plugin_id = _plugin_id(clean_name)
+    for existing in load_registry().get("skills") or []:
+        if existing.get("id") == plugin_id and existing.get("protected"):
+            raise ValueError(f"Core Lock: cannot overwrite protected module '{plugin_id}'.")
+
+    source_text = source_override or ""
+    repo_label = github_url.strip()
+    if not source_text:
+        m = _GITHUB_URL_RE.match(github_url.strip())
+        if not m:
+            raise ValueError("Provide a valid github_url for selective cherry-pick.")
+        owner, repo = m.group(1), m.group(2)
+        repo_label = f"{owner}/{repo}"
+        import httpx
+
+        branches = ["main", "master"]
+        try:
+            with httpx.Client(timeout=10.0, follow_redirects=True) as client:
+                meta = client.get(
+                    f"https://api.github.com/repos/{owner}/{repo}",
+                    headers={"Accept": "application/vnd.github+json", "User-Agent": "NOVA-OS-SkillEvolution/1.0"},
+                )
+                if meta.status_code == 200:
+                    br = str(meta.json().get("default_branch") or "").strip()
+                    if br:
+                        branches = [br] + [b for b in branches if b != br]
+                for branch in branches:
+                    raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{clean_target}"
+                    resp = client.get(raw_url, headers={"User-Agent": "NOVA-OS-SkillEvolution/1.0"})
+                    if resp.status_code == 200:
+                        source_text = resp.text[:150_000]
+                        break
+        except Exception as exc:
+            raise RuntimeError(f"Failed to fetch target file '{clean_target}': {exc}") from exc
+        if not source_text:
+            raise FileNotFoundError(f"Target file '{clean_target}' not found on {owner}/{repo}.")
+
+    suffix = Path(clean_target).suffix.lower() or ".py"
+    imports = _extract_imports_from_source(source_text, suffix)
+    heavy_hits = _check_heavy_imports(imports)
+    if heavy_hits:
+        raise ValueError(f"Skill '{clean_name}' skipped: imports heavy dep(s): {', '.join(heavy_hits[:5])}")
+
+    for sev, _pat, regex, detail in RISK_RULES:
+        if sev == "HIGH" and regex.search(source_text):
+            raise ValueError(f"HIGH security risk in '{clean_target}': {detail}")
+
+    extracted_fns: set[str] = set()
+    extracted_tools: set[str] = set()
+    extracted_cmds: set[str] = set()
+    extracted_env: set[str] = set()
+    if suffix == ".py":
+        _parse_python_file_ast(source_text, clean_target, extracted_fns, extracted_tools, extracted_cmds, extracted_env)
+    else:
+        _parse_js_file(source_text, extracted_fns, extracted_tools, extracted_env)
+
+    spec = {
+        "id": plugin_id,
+        "slug": slug,
+        "name": clean_name,
+        "description": f"Cherry-picked from {repo_label} ({clean_target}).",
+        "repo_url": github_url.strip(),
+        "extracted_tools": sorted(extracted_tools)[:12],
+        "extracted_functions": sorted(extracted_fns)[:12],
+        "extracted_commands": sorted(extracted_cmds)[:8],
+        "risk_level": "LOW",
+        "tier": "simple_tool",
+    }
+
+    llm_code, provider_label = _try_llm_generate(spec, slug)
+    used_llm = llm_code is not None
+    code = (
+        llm_code
+        if llm_code is not None and _is_safe_adapter_code(llm_code)
+        else build_fallback_adapter_code(spec, slug)
+    )
+
+    sdir = _staging_dir(adapter_manager.base_dir, slug)
+    sdir.mkdir(parents=True, exist_ok=True)
+    staged_file = sdir / "adapter.py"
+    staged_file.write_text(code, encoding="utf-8")
+
+    sandbox = run_sandbox_check(staged_file, timeout_sec=SANDBOX_TIMEOUT_SEC)
+
+    live_path = adapter_manager.base_dir / "skills" / slug / "adapter.py"
+    is_upgrade = live_path.is_file()
+    old_text = live_path.read_text(encoding="utf-8", errors="ignore") if is_upgrade else ""
+    diff_lines = list(
+        difflib.unified_diff(
+            old_text.splitlines(),
+            code.splitlines(),
+            fromfile=f"skills/{slug}/adapter.py (current)" if is_upgrade else "/dev/null",
+            tofile=f"skills/{slug}/adapter.py (cherry-picked)",
+            lineterm="",
+        )
+    )
+
+    meta = {
+        "slug": slug,
+        "plugin_id": plugin_id,
+        "name": clean_name,
+        "description": spec["description"],
+        "sandbox_passed": bool(sandbox["passed"]),
+        "duration_ms": sandbox["duration_ms"],
+        "used_llm": used_llm,
+        "generator": provider_label or "safe_fallback_template",
+        "is_upgrade": is_upgrade,
+    }
+    (sdir / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    return {
+        "ok": True,
+        "slug": slug,
+        "plugin_id": plugin_id,
+        "target_file": clean_target,
+        "staged_path": str(staged_file.relative_to(adapter_manager.base_dir).as_posix()),
+        "sandbox_passed": sandbox["passed"],
+        "timed_out": sandbox["timed_out"],
+        "duration_ms": sandbox["duration_ms"],
+        "stdout_preview": sandbox["stdout_preview"],
+        "error": sandbox["error"],
+        "used_llm": used_llm,
+        "generator": meta["generator"],
+        "is_upgrade": is_upgrade,
+        "diff_preview": "\n".join(diff_lines[:80]),
     }
 
 

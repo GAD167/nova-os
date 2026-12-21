@@ -39,7 +39,9 @@ from adapter_manager import AdapterManager, SkillDisabledError
 from skill_evolution import (
     analyze_repo,
     approve_evolution_candidate,
+    cherry_pick_skill,
     has_skill_backup,
+    precheck_github_repo,
     prepare_evolution_candidate,
     rollback_evolution_skill,
 )
@@ -453,6 +455,48 @@ def _extract_multipart_zip(body: bytes, content_type: str) -> tuple[bytes, str]:
         if filename:
             return part.get_payload(decode=True) or b"", filename
     raise ValueError("No .zip file found in multipart upload.")
+
+
+@app.post("/skills/evolution/precheck")
+async def evolution_precheck(
+    payload: dict,
+    x_nova_token: str | None = Header(default=None),
+) -> dict:
+    """1-second lightweight GitHub REST metadata check (zero archive download)."""
+    _verify_token(x_nova_token)
+    github_url = str(payload.get("github_url") or "").strip()
+    try:
+        return await asyncio.to_thread(precheck_github_repo, github_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)[:200]) from exc
+
+
+@app.post("/skills/evolution/cherry-pick")
+async def evolution_cherry_pick(
+    payload: dict,
+    x_nova_token: str | None = Header(default=None),
+) -> dict:
+    """Fetches a single target file, validates deps, generates adapter, and runs 10s sandbox test."""
+    _verify_token(x_nova_token)
+    github_url = str(payload.get("github_url") or "").strip()
+    skill_name = str(payload.get("skill_name") or "").strip()
+    target_file = str(payload.get("target_file") or "").strip()
+    try:
+        return await asyncio.to_thread(
+            cherry_pick_skill,
+            ADAPTER_MANAGER,
+            github_url=github_url,
+            skill_name=skill_name,
+            target_file=target_file,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)[:240]) from exc
 
 
 @app.post("/skills/evolution/analyze")
