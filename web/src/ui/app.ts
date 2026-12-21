@@ -1017,6 +1017,93 @@ export class NovaApp {
       }
     }
 
+    // 0. Sprint B Natural OS / Multi-Browser / File / Confirmation-Gated Automation routing
+    if (
+      !translatorMode &&
+      !imageDataUrl &&
+      /^(?:open|launch|start|go\s+to|find|locate|where\s+is|send\s+(?:a\s+)?(?:whatsapp\s+)?message\s+to|whatsapp|message)\b/i.test(
+        prompt.trim(),
+      )
+    ) {
+      try {
+        const base =
+          (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost') &&
+          window.location.port === '8765'
+            ? ''
+            : 'http://127.0.0.1:8765';
+        const osRes = await fetch(`${base}/skills/os/route`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt,
+            client_platform: /android/i.test(navigator.userAgent) ? 'android' : 'windows',
+          }),
+        });
+        if (osRes.ok) {
+          const osJson = (await osRes.json()) as {
+            ok?: boolean;
+            routed_to?: string | null;
+            result?: {
+              status?: string;
+              action_id?: string;
+              summary?: string;
+              message?: string;
+              url?: string;
+              risk?: 'LOW' | 'MEDIUM' | 'HIGH';
+              matches?: Array<{ name: string; path: string; size_mb: number }>;
+            };
+          };
+          const r = osJson.result;
+          if (osJson.ok && r) {
+            if (r.status === 'deep_link' && r.url) {
+              window.open(r.url, '_blank', 'noopener');
+            }
+            if (r.status === 'awaiting_confirmation' && r.action_id && r.summary) {
+              const actionId = r.action_id;
+              this.requestConfirmDemo({
+                action: osJson.routed_to ?? 'os_action',
+                params: { action_id: actionId },
+                risk: r.risk ?? 'HIGH',
+                summary: r.summary,
+                onConfirm: async () => {
+                  const cr = await fetch(`${base}/skills/action/confirm`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ action_id: actionId }),
+                  });
+                  const cj = (await cr.json().catch(() => ({}))) as { message?: string };
+                  const doneMsg = cj.message ?? 'Confirmed and executed.';
+                  this.chatLog.push({ role: 'assistant', text: doneMsg });
+                  this.showTranscript(doneMsg, !cr.ok, true);
+                  this.speech.speakQueue(doneMsg, 'en-IN', 'calm');
+                  this.renderDrawer();
+                },
+              });
+              return;
+            }
+            if (r.status === 'multiple_matches' && r.matches?.length) {
+              const lines = r.matches.map((m, i) => `${i + 1}. ${m.name} (${m.size_mb} MB) — ${m.path}`).join('\n');
+              const reply = `${r.message}\n${lines}`;
+              this.chatLog.push({ role: 'user', text: prompt }, { role: 'assistant', text: reply });
+              this.showTranscript(r.message ?? 'Multiple files matched.', false, true);
+              this.openDrawer('chat');
+              return;
+            }
+            if (r.message) {
+              this.chatLog.push({ role: 'user', text: prompt }, { role: 'assistant', text: r.message });
+              this.showTranscript(r.message, false, true);
+              this.fsm.transition('SPEAKING', 'os_routed');
+              this.speech.speakQueue(r.message, 'en-IN', 'calm');
+              if (this.drawerOpen && this.activeDrawerTab === 'chat') this.renderDrawer();
+              return;
+            }
+          }
+        }
+      } catch {
+        // Companion offline — fall through smoothly to normal LLM chat
+      }
+    }
+
     // 0. Sprint 2 voice triggers: Circle-to-Explain, Camera Vision, Git Diff, Story Mode
     if (!translatorMode && !imageDataUrl) {
       const visionIntent = matchVisionVoiceTrigger(prompt);

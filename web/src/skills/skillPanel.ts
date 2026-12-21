@@ -571,7 +571,10 @@ export function renderSkillsPanel(
     <div class="card">
       <div class="row-between">
         <span class="card-title">Active Skills (${state.adapterSkills.length})</span>
-        <button class="btn" id="sk-adapter-refresh" style="padding:3px 9px;font-size:10.5px" ${state.adapterLoading ? 'disabled' : ''}>Refresh</button>
+        <div style="display:flex;gap:5px">
+          <button class="btn" id="sk-reindex-btn" style="padding:3px 9px;font-size:10.5px" title="Refresh installed apps &amp; local drives index">Refresh Apps &amp; Files Index</button>
+          <button class="btn" id="sk-adapter-refresh" style="padding:3px 9px;font-size:10.5px" ${state.adapterLoading ? 'disabled' : ''}>Refresh</button>
+        </div>
       </div>
       ${state.adapterError ? `<div class="muted-note" style="color:#ff99aa;font-size:11px">${esc(state.adapterError)}</div>` : ''}
       <div id="sk-adapter-list" style="display:flex;flex-direction:column;gap:6px;margin-top:4px">${adapterRowsHtml}</div>
@@ -856,6 +859,20 @@ export function renderSkillsPanel(
       state.approving = false;
       rerender();
     }
+  });
+
+  container.querySelector('#sk-reindex-btn')?.addEventListener('click', async () => {
+    try {
+      const base = getCompanionSkillsBaseUrl();
+      const res = await fetch(`${base}/skills/files/reindex`, { method: 'POST' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      state.status = 'Background refresh started for installed apps & local file index.';
+      onNotify(state.status, false);
+    } catch (err) {
+      state.status = `Could not start index refresh (${err instanceof Error ? err.message : 'offline'}).`;
+      onNotify(state.status, true);
+    }
+    rerender();
   });
 
   container.querySelector('#sk-adapter-refresh')?.addEventListener('click', () => {

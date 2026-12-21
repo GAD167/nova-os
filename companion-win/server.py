@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -46,6 +47,9 @@ from skill_evolution import (
     rollback_evolution_skill,
 )
 from skill_manager import load_registry, record_plugin_audit
+from skills.browser_automator import adapter as browser_automator
+from skills.os_app_browser_router import adapter as os_app_browser_router
+from skills.universal_file_finder import adapter as universal_file_finder
 
 BASE_DIR = Path(__file__).resolve().parent
 ADAPTER_MANAGER = AdapterManager(base_dir=BASE_DIR)
@@ -575,6 +579,127 @@ async def evolution_rollback(
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)[:240]) from exc
+
+
+# --- Sprint B: Universal App, Multi-Browser Automation & All-Files Engine ---
+_FILE_INTENT_RE = re.compile(
+    r"^(?:find(?:\s+and\s+open)?|locate|where\s+is|search\s+(?:my\s+)?(?:files?|folders?|pc|laptop|drives?))\b|\b(?:book|pdf|clip|video|doc|docx|ppt|pptx|presentation|screenshot|file|folder)\b",
+    re.I,
+)
+_APP_OPEN_RE = re.compile(
+    r"^(?:open|launch|start|go\s+to)\s+|\b(?:in|on|with|using)\s+(?:google\s+chrome|opera\s+gx|microsoft\s+edge|mozilla\s+firefox|chrome|opera|edge|firefox|brave)\b",
+    re.I,
+)
+
+
+def _is_skill_enabled(name: str) -> bool:
+    entry = ADAPTER_MANAGER.get_skill(name)
+    return bool(entry and entry.get("enabled", False))
+
+
+@app.post("/skills/os/route")
+async def os_route(
+    payload: dict,
+    request: Request,
+    x_nova_token: str | None = Header(default=None),
+) -> dict:
+    """Natural command router dispatching to Sprint B modular skills (respects ON/OFF toggles)."""
+    _verify_token(x_nova_token)
+    prompt = str(payload.get("prompt") or "").strip()
+    if not prompt:
+        raise HTTPException(status_code=400, detail="prompt is required.")
+    dry_run = bool(payload.get("dry_run", False))
+    ua = str(payload.get("user_agent") or request.headers.get("user-agent") or "")
+    client_platform = str(payload.get("client_platform") or "").strip().lower()
+    if not client_platform:
+        client_platform = "android" if "android" in ua.lower() else "windows"
+
+    outbound = browser_automator.parse_outbound_intent(prompt)
+    if outbound is not None or re.search(r"\b(summarize\s+page|read\s+page|check\s+notifications)\b", prompt, re.I):
+        if not _is_skill_enabled("browser_automator"):
+            raise HTTPException(status_code=409, detail="Skill 'browser_automator' is disabled.")
+        result = await asyncio.to_thread(browser_automator.run, prompt, "", dry_run)
+        return {"ok": True, "routed_to": "browser_automator", "result": result}
+
+    if _FILE_INTENT_RE.search(prompt) and not re.search(r"\b(youtube|instagram|google|github|reddit|spotify|whatsapp|chrome|opera|edge|firefox|brave)\b", prompt, re.I):
+        if not _is_skill_enabled("universal_file_finder"):
+            raise HTTPException(status_code=409, detail="Skill 'universal_file_finder' is disabled.")
+        result = await asyncio.to_thread(universal_file_finder.run, prompt, dry_run)
+        return {"ok": True, "routed_to": "universal_file_finder", "result": result}
+
+    if _APP_OPEN_RE.search(prompt):
+        if not _is_skill_enabled("os_app_browser_router"):
+            raise HTTPException(status_code=409, detail="Skill 'os_app_browser_router' is disabled.")
+        result = await asyncio.to_thread(os_app_browser_router.run, prompt, client_platform, dry_run)
+        return {"ok": True, "routed_to": "os_app_browser_router", "result": result}
+
+    return {"ok": False, "routed_to": None, "result": {"status": "unmatched", "message": "No Sprint B OS command matched."}}
+
+
+@app.post("/skills/action/confirm")
+async def confirm_pending_action(
+    payload: dict,
+    x_nova_token: str | None = Header(default=None),
+) -> dict:
+    """Confirms a pending 2-step browser action or executable file launch."""
+    _verify_token(x_nova_token)
+    action_id = str(payload.get("action_id") or "").strip()
+    if not action_id:
+        raise HTTPException(status_code=400, detail="action_id is required.")
+    dry_run = bool(payload.get("dry_run", False))
+    try:
+        if action_id.startswith("exec_"):
+            return await asyncio.to_thread(universal_file_finder.confirm_executable_open, action_id, dry_run)
+        return await asyncio.to_thread(browser_automator.confirm_action, action_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)[:240]) from exc
+
+
+@app.post("/skills/action/cancel")
+async def cancel_pending_action(
+    payload: dict,
+    x_nova_token: str | None = Header(default=None),
+) -> dict:
+    """Cancels a pending 2-step browser action or executable file launch safely."""
+    _verify_token(x_nova_token)
+    action_id = str(payload.get("action_id") or "").strip()
+    if not action_id:
+        raise HTTPException(status_code=400, detail="action_id is required.")
+    try:
+        if action_id.startswith("exec_"):
+            return await asyncio.to_thread(universal_file_finder.cancel_executable_open, action_id)
+        return await asyncio.to_thread(browser_automator.cancel_action, action_id)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.post("/skills/files/reindex")
+async def reindex_apps_and_files(
+    x_nova_token: str | None = Header(default=None),
+) -> dict:
+    """Triggers lightweight non-blocking background refresh of apps_cache.json and file_index.db."""
+    _verify_token(x_nova_token)
+    file_status = universal_file_finder.start_background_reindex()
+    import threading
+
+    threading.Thread(target=os_app_browser_router.refresh_apps_cache, daemon=True).start()
+    return {"ok": True, "files": file_status, "apps": "refresh_started"}
+
+
+@app.post("/skills/files/open")
+async def open_selected_file(
+    payload: dict,
+    x_nova_token: str | None = Header(default=None),
+) -> dict:
+    """Opens a user-selected match from universal_file_finder (still gates executables)."""
+    _verify_token(x_nova_token)
+    path_str = str(payload.get("path") or "").strip()
+    if not path_str:
+        raise HTTPException(status_code=400, detail="path is required.")
+    dry_run = bool(payload.get("dry_run", False))
+    return await asyncio.to_thread(universal_file_finder.open_file_safely, path_str, dry_run)
 
 
 # --- Sprint 5: Long-Term Memory JSON Sync & 60s One-Time Encrypted Sync ---

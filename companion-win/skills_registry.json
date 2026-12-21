@@ -14,6 +14,41 @@
         }
       },
       "enabled": true
+    },
+    {
+      "name": "os_app_browser_router",
+      "description": "Launches any installed Windows app or requested browser (Chrome, Opera, Edge, Firefox, Brave) with site/search URLs; returns deep links on Android.",
+      "entry_point": "skills/os_app_browser_router/adapter.py",
+      "function": "run",
+      "parameters": {
+        "prompt": { "type": "string", "default": "" },
+        "client_platform": { "type": "string", "default": "windows" },
+        "dry_run": { "type": "boolean", "default": false }
+      },
+      "enabled": true
+    },
+    {
+      "name": "browser_automator",
+      "description": "Visible Playwright automation using your already-installed browser (zero extra Chromium download) with mandatory 2-step confirmation for outbound actions.",
+      "entry_point": "skills/browser_automator/adapter.py",
+      "function": "run",
+      "parameters": {
+        "prompt": { "type": "string", "default": "" },
+        "browser": { "type": "string", "default": "" },
+        "dry_run": { "type": "boolean", "default": false }
+      },
+      "enabled": true
+    },
+    {
+      "name": "universal_file_finder",
+      "description": "Lightweight SQLite FTS5 file finder across all local drives and user folders (skips OS/dev junk, gates executables behind confirmation).",
+      "entry_point": "skills/universal_file_finder/adapter.py",
+      "function": "run",
+      "parameters": {
+        "query": { "type": "string", "default": "" },
+        "dry_run": { "type": "boolean", "default": false }
+      },
+      "enabled": true
     }
   ]
 }
