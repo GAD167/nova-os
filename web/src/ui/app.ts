@@ -61,11 +61,11 @@ import {
 } from '../workbench/hologramWorkbench';
 import { renderWorkbenchPanel } from '../workbench/workbenchPanel';
 import {
+  auditReportToEvolutionReport,
   createSkillPanelState,
   renderSkillsPanel,
 } from '../skills/skillPanel';
 import { analyzeLocalZip } from '../skills/skillAnalyzer';
-import { compareSkillWithRegistry } from '../skills/skillRegistry';
 import {
   createCodeStudioState,
   renderCodeStudioPanel,
@@ -562,7 +562,7 @@ export class NovaApp {
           <button class="tab-btn" data-tab="media">Media</button>
           <button class="tab-btn" data-tab="workbench">3D Lab</button>
           <button class="tab-btn" data-tab="memory">Memory</button>
-          <button class="tab-btn" data-tab="skills">Skills</button>
+          <button class="tab-btn" data-tab="skills">Skill Lab</button>
           <button class="tab-btn" data-tab="translator">Translator</button>
           <button class="tab-btn" data-tab="vision">Vision</button>
           <button class="tab-btn" data-tab="debug">Debug</button>
@@ -642,8 +642,9 @@ export class NovaApp {
         this.renderDrawer();
         try {
           const rep = await analyzeLocalZip(file);
-          this.skillState.report = rep;
-          this.skillState.comparison = compareSkillWithRegistry(this.skillState.registry, rep);
+          this.skillState.evoReport = auditReportToEvolutionReport(rep);
+          this.skillState.evoPrepare = null;
+          this.skillState.showBlueprint = false;
           this.skillState.status = `Audited ${file.name} (${rep.fileCount} files, ${rep.redFlags.length} flag(s)).`;
           this.showTranscript(this.skillState.status, false, true);
         } catch (err) {

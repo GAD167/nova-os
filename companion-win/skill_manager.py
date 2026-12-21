@@ -69,12 +69,62 @@ def save_registry(data: dict[str, Any]) -> None:
     REGISTRY_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
+def record_plugin_audit(entry: dict[str, Any]) -> dict[str, Any]:
+    """Safely records a read-only GitHub/.ZIP audit summary into plugins/skills_registry.json."""
+    skill_id = re.sub(r"[^a-z0-9-]+", "-", str(entry.get("id") or entry.get("name") or "").lower()).strip("-")[:48]
+    if not skill_id:
+        raise ValueError("Plugin id or name is required.")
+
+    reg = load_registry()
+    skills: list[dict[str, Any]] = list(reg.get("skills") or [])
+    for existing in skills:
+        if existing.get("id") == skill_id and existing.get("protected"):
+            raise ValueError(f"Cannot overwrite protected core module: {skill_id}")
+
+    risk = str(entry.get("risk_level") or "LOW").upper()
+    if risk not in ("LOW", "MEDIUM", "HIGH"):
+        risk = "LOW"
+
+    record = {
+        "id": skill_id,
+        "name": str(entry.get("name") or skill_id)[:100],
+        "description": str(entry.get("description") or "")[:280],
+        "category": str(entry.get("category") or "general"),
+        "source": str(entry.get("source") or "github"),
+        "repoUrl": entry.get("repoUrl"),
+        "version": str(entry.get("version") or "0.1.0"),
+        "protected": False,
+        "installed": False,
+        "disk_size_mb": float(entry.get("disk_size_mb") or 0.0),
+        "ram_tier": str(entry.get("ram_tier") or "LOW"),
+        "requires_gpu": bool(entry.get("requires_gpu", False)),
+        "offline_capable": bool(entry.get("offline_capable", True)),
+        "venv_path": entry.get("venv_path"),
+        "entry_point": str(entry.get("entry_point") or "README.md"),
+        "capabilities": [str(x) for x in (entry.get("capabilities") or [])][:12],
+        "health_status": str(entry.get("health_status") or "recorded_only"),
+        "risk_level": risk,
+        "extracted_tools": [str(x) for x in (entry.get("extracted_tools") or [])][:14],
+        "extracted_functions": [str(x) for x in (entry.get("extracted_functions") or [])][:14],
+        "extracted_commands": [str(x) for x in (entry.get("extracted_commands") or [])][:10],
+        "runnable_status": "Recorded Only",
+    }
+
+    skills = [s for s in skills if s.get("id") != skill_id]
+    skills.append(record)
+    reg["skills"] = skills
+    save_registry(reg)
+    return record
+
+
 def audit_zip_readonly(zip_path: Path) -> dict[str, Any]:
     """Read-only static audit of a local .zip archive without extracting or running code."""
     flags: list[dict[str, str]] = []
     files: list[str] = []
     total_bytes = 0
     readme_text = ""
+    extracted_tools: list[str] = []
+    extracted_functions: list[str] = []
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         for info in zf.infolist()[:250]:
@@ -92,6 +142,15 @@ def audit_zip_readonly(zip_path: Path) -> dict[str, Any]:
                 for sev, pat, regex, detail in RISK_RULES:
                     if regex.search(text):
                         flags.append({"severity": sev, "pattern": pat, "file": info.filename, "detail": detail})
+                if lower.endswith(".py"):
+                    for m in re.finditer(r"@(?:app|router)\.(get|post|put|delete)\(\s*['\"]([^'\"]+)['\"]", text, re.I):
+                        label = f"{m.group(1).upper()} {m.group(2)}"
+                        if label not in extracted_tools:
+                            extracted_tools.append(label)
+                    for m in re.finditer(r"^(?:async\s+)?def\s+([A-Za-z][A-Za-z0-9_]*)\s*\(", text, re.M):
+                        fn = f"{m.group(1)}()"
+                        if fn not in extracted_functions and not m.group(1).startswith("_"):
+                            extracted_functions.append(fn)
 
     risk = "HIGH" if any(f["severity"] == "HIGH" for f in flags) else "MEDIUM" if flags else "LOW"
     return {
@@ -102,6 +161,9 @@ def audit_zip_readonly(zip_path: Path) -> dict[str, Any]:
         "readme_excerpt": readme_text,
         "red_flags": flags[:15],
         "risk_level": risk,
+        "extracted_tools": extracted_tools[:14],
+        "extracted_functions": extracted_functions[:14],
+        "runnable_status": "Recorded Only",
     }
 
 

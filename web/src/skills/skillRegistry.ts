@@ -191,19 +191,29 @@ export function compareSkillWithRegistry(
   };
 }
 
+export function getSkillRunnableStatus(skill: RegisteredSkill): 'Recorded Only' | 'Ready to Run' {
+  if (skill.runnable_status) return skill.runnable_status;
+  if (skill.installed && skill.health_status === 'healthy') return 'Ready to Run';
+  return 'Recorded Only';
+}
+
 export function auditToRegisteredSkill(
   report: SkillAuditReport,
   status = 'staged_browser_audit',
 ): RegisteredSkill {
+  const combinedCaps = Array.from(
+    new Set([report.category, report.runtime, ...report.learnedTools.slice(0, 6)]),
+  );
   return {
     id: report.id,
     name: report.name,
+    description: report.summary,
     category: report.category,
     source: report.source,
     repoUrl: report.source === 'github' ? report.sourceRef : null,
     version: '0.1.0',
     protected: false,
-    installed: true,
+    installed: false,
     disk_size_mb: report.estimatedDiskMb,
     ram_tier: report.ramTier,
     requires_gpu: report.requiresGpu,
@@ -212,9 +222,13 @@ export function auditToRegisteredSkill(
       ? `companion-win/plugins/${report.id}/venv`
       : null,
     entry_point: report.entryFiles[0] ?? 'README.md',
-    capabilities: [report.category, report.runtime],
+    capabilities: combinedCaps,
     health_status: status,
     risk_level: report.riskLevel,
+    extracted_tools: report.learnedTools,
+    extracted_functions: report.learnedFunctions,
+    extracted_commands: report.learnedCommands,
+    runnable_status: report.runnableStatus,
   };
 }
 

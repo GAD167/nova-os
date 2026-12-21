@@ -116,4 +116,65 @@ describe('Pillar 1 — GitHub/ZIP Skill Analyzer & Atomic Swap', () => {
     expect(swapped.registry.some((s) => s.id === 'old-tts')).toBe(false);
     expect(swapped.registry.some((s) => s.id === 'lite-tts')).toBe(true);
   });
+
+  it('extracts exact tools, functions, and commands and marks scanned repos as Recorded Only', () => {
+    const report = auditExtractedFiles('open-ultron-demo', 'github', 'https://github.com/example/open-ultron-demo', [
+      {
+        path: 'README.md',
+        sizeBytes: 180,
+        content: '# Open Ultron Demo\n\nDesktop helper.\n```bash\npython main.py\nnpm run dev\n```',
+      },
+      {
+        path: 'server.py',
+        sizeBytes: 240,
+        content:
+          '@app.get("/status")\ndef get_status():\n    return {}\n\n@tool\ndef capture_screen():\n    return True\n',
+      },
+      {
+        path: 'helper.ts',
+        sizeBytes: 90,
+        content: 'export async function summarizeText(input: string) { return input; }\n',
+      },
+    ]);
+
+    expect(report.runnableStatus).toBe('Recorded Only');
+    expect(report.learnedTools).toEqual(expect.arrayContaining(['GET /status', 'tool:capture_screen']));
+    expect(report.learnedFunctions).toEqual(expect.arrayContaining(['get_status()', 'capture_screen()', 'summarizeText()']));
+    expect(report.learnedCommands).toEqual(expect.arrayContaining(['python main.py', 'npm run dev']));
+  });
+
+  it('extracts scripts/entry points from pyproject.toml, package.json, classes, and arrow exports', () => {
+    const report = auditExtractedFiles('ultron-sample', 'github', 'https://github.com/example/ultron-sample', [
+      {
+        path: 'pyproject.toml',
+        sizeBytes: 180,
+        content: '[project]\nname = "ultron-sample"\n[project.scripts]\nultron-cli = "ultron.main:app"\n',
+      },
+      {
+        path: 'package.json',
+        sizeBytes: 140,
+        content: JSON.stringify({ main: 'index.js', scripts: { start: 'node index.js' } }),
+      },
+      {
+        path: 'core.py',
+        sizeBytes: 120,
+        content: 'class Assistant:\n    def speak(self, text):\n        return text\n',
+      },
+      {
+        path: 'utils.ts',
+        sizeBytes: 90,
+        content: 'export const parseCommand = (s: string) => s.trim();\n',
+      },
+    ]);
+
+    expect(report.learnedTools).toEqual(
+      expect.arrayContaining(['cli:ultron-cli', 'entry:index.js', 'class:Assistant']),
+    );
+    expect(report.learnedFunctions).toEqual(
+      expect.arrayContaining(['speak()', 'parseCommand()']),
+    );
+    expect(report.learnedCommands).toEqual(
+      expect.arrayContaining(['ultron-cli', 'npm run start']),
+    );
+  });
 });

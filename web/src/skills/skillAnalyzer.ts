@@ -103,6 +103,25 @@ export function parseDependencies(files: RawArchiveFile[]): {
       } catch {
         // Ignore malformed package.json during read-only audit
       }
+    } else if (/(^|\/)pyproject\.toml$/i.test(f.path) && f.content) {
+      let inDeps = false;
+      for (const line of f.content.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (/^\[(project\.optional-dependencies|project|tool\.poetry)\]/.test(trimmed)) {
+          inDeps = trimmed === '[project]' || trimmed === '[tool.poetry]';
+          continue;
+        }
+        if (/^\[/.test(trimmed)) {
+          inDeps = false;
+          continue;
+        }
+        if (inDeps && trimmed.startsWith('dependencies')) {
+          const matches = trimmed.match(/["']([A-Za-z0-9_.-]+)(?:[<>=!~;\[\s"'])/g) ?? [];
+          for (const raw of matches) {
+            deps.add(raw.replace(/^["']|["'<>=!~;\[\s]$/g, ''));
+          }
+        }
+      }
     }
   }
 
@@ -135,6 +154,188 @@ function estimateFootprint(deps: string[], totalSizeKb: number): {
     ramTier,
     requiresGpu,
     offlineCapable,
+  };
+}
+
+/**
+ * Extracts exact tools, functions, and CLI commands statically from scanned files
+ * and README code blocks (zero execution).
+ */
+export function extractLearnedCapabilities(
+  files: RawArchiveFile[],
+  readme: string,
+): {
+  tools: string[];
+  functions: string[];
+  commands: string[];
+} {
+  const tools = new Set<string>();
+  const functions = new Set<string>();
+  const commands = new Set<string>();
+
+  const pyRouteRe = /@(?:app|router|bp)\.(get|post|put|delete|patch)\(\s*['"]([^'"]+)['"]/gi;
+  const pyToolDecRe = /@(?:[\w.]*\.)?(?:tool|mcp\.tool|function_tool)\b[^\n]*\n\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)/g;
+  const pyCliDecRe = /@(?:[\w.]*\.)?command\(\s*(?:['"]([^'"]+)['"])?[^\n]*\n\s*(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)/g;
+  const argparseRe = /add_parser\(\s*['"]([^'"]+)['"]/g;
+  const pyDefRe = /^(?:[ \t]{0,4})(?:async\s+)?def\s+([A-Za-z][A-Za-z0-9_]*)\s*\(/gm;
+  const pyClassRe = /^class\s+([A-Z][A-Za-z0-9_]*)\b/gm;
+  const jsExportFnRe = /^\s*export\s+(?:default\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/gm;
+  const jsExportArrowRe = /^\s*export\s+const\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>/gm;
+  const jsExportClassRe = /^\s*export\s+(?:default\s+)?class\s+([A-Z][A-Za-z0-9_]*)\b/gm;
+  const cjsExportsRe = /module\.exports\s*=\s*\{([^}]+)\}/g;
+
+  for (const f of files) {
+    if (!f.content) continue;
+    if (/(^|\/)package\.json$/i.test(f.path)) {
+      try {
+        const pkg = JSON.parse(f.content) as {
+          scripts?: Record<string, string>;
+          bin?: string | Record<string, string>;
+          main?: string;
+        };
+        for (const scriptName of Object.keys(pkg.scripts ?? {})) {
+          commands.add(`npm run ${scriptName}`);
+        }
+        if (typeof pkg.bin === 'string') {
+          commands.add(pkg.bin);
+        } else if (pkg.bin && typeof pkg.bin === 'object') {
+          for (const binName of Object.keys(pkg.bin)) {
+            tools.add(`cli:${binName}`);
+          }
+        }
+        if (pkg.main) {
+          tools.add(`entry:${pkg.main}`);
+        }
+      } catch {
+        // Ignore malformed package.json
+      }
+      continue;
+    }
+
+    if (/(^|\/)pyproject\.toml$/i.test(f.path)) {
+      const sectionRe = /\[(?:project\.scripts|tool\.poetry\.scripts)\]([\s\S]*?)(?:\r?\n\[|$)/gi;
+      let sec: RegExpExecArray | null;
+      while ((sec = sectionRe.exec(f.content)) !== null) {
+        for (const line of sec[1].split(/\r?\n/)) {
+          const kv = line.match(/^\s*([A-Za-z0-9_.-]+)\s*=\s*['"]([^'"]+)['"]/);
+          if (kv) {
+            commands.add(kv[1]);
+            tools.add(`cli:${kv[1]}`);
+          }
+        }
+      }
+      continue;
+    }
+
+    if (/(^|\/)(setup\.py|setup\.cfg)$/i.test(f.path)) {
+      const csRe = /([A-Za-z0-9_.-]+)\s*=\s*[A-Za-z0-9_.]+:[A-Za-z0-9_]+/g;
+      let m: RegExpExecArray | null;
+      while ((m = csRe.exec(f.content)) !== null) {
+        commands.add(m[1]);
+        tools.add(`cli:${m[1]}`);
+      }
+      continue;
+    }
+
+    if (/(^|\/)makefile$/i.test(f.path)) {
+      const tgtRe = /^([a-z][a-z0-9_-]{1,28})\s*:/gm;
+      let m: RegExpExecArray | null;
+      while ((m = tgtRe.exec(f.content)) !== null) {
+        if (!['phony', 'default', 'all'].includes(m[1])) {
+          commands.add(`make ${m[1]}`);
+        }
+      }
+      continue;
+    }
+
+    if (/(^|\/)dockerfile$/i.test(f.path)) {
+      const cmdRe = /^(?:CMD|ENTRYPOINT)\s+(.+)$/gim;
+      let m: RegExpExecArray | null;
+      while ((m = cmdRe.exec(f.content)) !== null) {
+        commands.add(m[1].trim().slice(0, 72));
+      }
+      continue;
+    }
+
+    if (/\.(py)$/i.test(f.path)) {
+      let m: RegExpExecArray | null;
+      pyRouteRe.lastIndex = 0;
+      while ((m = pyRouteRe.exec(f.content)) !== null) {
+        tools.add(`${m[1].toUpperCase()} ${m[2]}`);
+      }
+      pyToolDecRe.lastIndex = 0;
+      while ((m = pyToolDecRe.exec(f.content)) !== null) {
+        tools.add(`tool:${m[1]}`);
+      }
+      pyCliDecRe.lastIndex = 0;
+      while ((m = pyCliDecRe.exec(f.content)) !== null) {
+        commands.add(m[1] || m[2]);
+      }
+      argparseRe.lastIndex = 0;
+      while ((m = argparseRe.exec(f.content)) !== null) {
+        commands.add(m[1]);
+      }
+      pyClassRe.lastIndex = 0;
+      while ((m = pyClassRe.exec(f.content)) !== null) {
+        tools.add(`class:${m[1]}`);
+      }
+      pyDefRe.lastIndex = 0;
+      while ((m = pyDefRe.exec(f.content)) !== null) {
+        const fn = m[1];
+        if (!fn.startsWith('_')) functions.add(`${fn}()`);
+      }
+    } else if (/\.(js|ts|mjs|cjs)$/i.test(f.path)) {
+      let m: RegExpExecArray | null;
+      jsExportFnRe.lastIndex = 0;
+      while ((m = jsExportFnRe.exec(f.content)) !== null) {
+        functions.add(`${m[1]}()`);
+      }
+      jsExportArrowRe.lastIndex = 0;
+      while ((m = jsExportArrowRe.exec(f.content)) !== null) {
+        functions.add(`${m[1]}()`);
+      }
+      jsExportClassRe.lastIndex = 0;
+      while ((m = jsExportClassRe.exec(f.content)) !== null) {
+        tools.add(`class:${m[1]}`);
+      }
+      cjsExportsRe.lastIndex = 0;
+      while ((m = cjsExportsRe.exec(f.content)) !== null) {
+        for (const sym of m[1].split(',')) {
+          const clean = sym.split(':')[0].trim();
+          if (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(clean)) functions.add(`${clean}()`);
+        }
+      }
+    }
+  }
+
+  // Pull concise runnable CLI commands from README fenced blocks
+  const fenceRe = /```(?:bash|sh|shell|powershell|ps1|cmd|console|zsh)?\r?\n([\s\S]*?)```/gi;
+  const cmdStartRe =
+    /^(?:python3?|py|node|npm|npx|pnpm|yarn|bun|pip3?|poetry|uv|git|ollama|cargo|go|uvicorn|docker|curl|make|streamlit|gradio)\s+\S+/i;
+  let fence: RegExpExecArray | null;
+  while ((fence = fenceRe.exec(readme)) !== null) {
+    for (const rawLine of fence[1].split(/\r?\n/)) {
+      const line = rawLine.replace(/^[$>]\s*/, '').trim();
+      if (!line || line.startsWith('#') || line.length > 90) continue;
+      if (cmdStartRe.test(line)) {
+        commands.add(line);
+      }
+    }
+  }
+
+  // If no fenced commands matched, scan short inline CLI examples in README
+  if (commands.size === 0) {
+    const inlineCmdRe = /`((?:python3?|npm|npx|pip3?|uv|poetry|docker|streamlit|gradio|uvicorn|node)\s+[^`\n]{2,64})`/gi;
+    let im: RegExpExecArray | null;
+    while ((im = inlineCmdRe.exec(readme)) !== null) {
+      commands.add(im[1].trim());
+    }
+  }
+
+  return {
+    tools: Array.from(tools).slice(0, 16),
+    functions: Array.from(functions).slice(0, 16),
+    commands: Array.from(commands).slice(0, 12),
   };
 }
 
@@ -200,6 +401,7 @@ export function auditExtractedFiles(
   const combinedText = `${name} ${readme.slice(0, 1200)} ${deps.join(' ')} ${files.map((f) => f.path).slice(0, 40).join(' ')}`;
   const category = classifySkillCategory(combinedText);
   const { diskMb, ramTier, requiresGpu, offlineCapable } = estimateFootprint(deps, totalSizeKb);
+  const learned = extractLearnedCapabilities(files, readme);
 
   const firstParagraph = readme
     .split(/\r?\n\s*\r?\n/)
@@ -229,6 +431,10 @@ export function auditExtractedFiles(
     redFlags: redFlags.slice(0, 15),
     riskLevel,
     runtime,
+    learnedTools: learned.tools,
+    learnedFunctions: learned.functions,
+    learnedCommands: learned.commands,
+    runnableStatus: 'Recorded Only',
   };
 }
 
@@ -250,7 +456,7 @@ export async function analyzeLocalZip(file: File): Promise<SkillAuditReport> {
       : '';
 
   const inspectTextRe =
-    /(readme\.md|requirements\.txt|package\.json|pyproject\.toml|\.(py|js|ts|mjs|sh|ps1|bat))$/i;
+    /(readme\.md|requirements\.txt|package\.json|pyproject\.toml|setup\.py|setup\.cfg|makefile|dockerfile|\.(py|js|ts|mjs|sh|ps1|bat))$/i;
 
   for (const entry of entries.slice(0, 250)) {
     const cleanPath = sharedRoot && entry.name.startsWith(sharedRoot)
@@ -328,12 +534,34 @@ export async function analyzeGitHubRepo(repoUrl: string): Promise<SkillAuditRepo
     sizeBytes: b.size ?? 0,
   }));
 
-  // Read only key manifest/README/entry files for zero-execution audit
-  const targetFiles = files.filter((f) =>
-    /(^|\/)(readme\.md|requirements\.txt|package\.json|main\.py|app\.py|index\.(js|ts)|server\.py)$/i.test(
-      f.path,
-    ),
-  ).slice(0, 8);
+  // Prioritize README, manifests, entry/tool files, AND shallow top-level code files (up to 20 total)
+  const priorityRe =
+    /(^|\/)(readme\.md|pyproject\.toml|requirements\.txt|package\.json|setup\.py|setup\.cfg|makefile|dockerfile|main\.py|app\.py|index\.(js|ts|mjs)|server\.py|cli\.py|run\.py|start\.py|tools?\.py|skills?\.py|commands?\.py|agent\.py|assistant\.py|actions?\.py|handlers?\.py|routes?\.py|api\.py|core\.py)$/i;
+  const shallowCodeRe = /^([^/]+\/)?[^/]+\.(py|js|ts|mjs)$/i;
+  const skipCodeRe = /(^|\/)(test_|.*_test\.|.*\.test\.|.*\.spec\.|node_modules|venv|\.venv|dist|build)/i;
+
+  const pickedPaths = new Set<string>();
+  const targetFiles: RawArchiveFile[] = [];
+  for (const f of files) {
+    if (priorityRe.test(f.path) && !pickedPaths.has(f.path)) {
+      pickedPaths.add(f.path);
+      targetFiles.push(f);
+      if (targetFiles.length >= 20) break;
+    }
+  }
+  if (targetFiles.length < 20) {
+    for (const f of files) {
+      if (
+        shallowCodeRe.test(f.path) &&
+        !skipCodeRe.test(f.path) &&
+        !pickedPaths.has(f.path)
+      ) {
+        pickedPaths.add(f.path);
+        targetFiles.push(f);
+        if (targetFiles.length >= 20) break;
+      }
+    }
+  }
 
   await Promise.all(
     targetFiles.map(async (f) => {

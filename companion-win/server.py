@@ -34,8 +34,16 @@ from media.ffmpeg_engine import (
     VALID_TRANSITIONS,
     generate_viral_ass_subtitles,
 )
+from adapter_generator import generate_and_register_adapter
 from adapter_manager import AdapterManager, SkillDisabledError
-from skill_manager import load_registry
+from skill_evolution import (
+    analyze_repo,
+    approve_evolution_candidate,
+    has_skill_backup,
+    prepare_evolution_candidate,
+    rollback_evolution_skill,
+)
+from skill_manager import load_registry, record_plugin_audit
 
 BASE_DIR = Path(__file__).resolve().parent
 ADAPTER_MANAGER = AdapterManager(base_dir=BASE_DIR)
@@ -345,6 +353,20 @@ async def plugins_registry(x_nova_token: str | None = Header(default=None)) -> d
     return load_registry()
 
 
+@app.post("/plugins/registry/record")
+async def record_plugin_entry(
+    entry: dict,
+    x_nova_token: str | None = Header(default=None),
+) -> dict:
+    """Saves a read-only GitHub/.ZIP audit summary into plugins/skills_registry.json (Recorded Only)."""
+    _verify_token(x_nova_token)
+    try:
+        saved = record_plugin_audit(entry)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "skill": saved}
+
+
 # --- Modular Adapter Layer (On-Demand Lightweight Skills) ---
 class SkillToggleRequest(BaseModel):
     name: str
@@ -359,7 +381,12 @@ class SkillRunRequest(BaseModel):
 @app.get("/skills")
 async def list_adapter_skills(x_nova_token: str | None = Header(default=None)) -> dict:
     _verify_token(x_nova_token)
-    return {"ok": True, "skills": ADAPTER_MANAGER.list_skills()}
+    items = []
+    for s in ADAPTER_MANAGER.list_skills():
+        entry = dict(s)
+        entry["has_backup"] = has_skill_backup(BASE_DIR, str(entry.get("name") or ""))
+        items.append(entry)
+    return {"ok": True, "skills": items}
 
 
 @app.post("/skills/toggle")
@@ -394,6 +421,116 @@ async def run_adapter_skill(
     except Exception as exc:
         raise HTTPException(status_code=500, detail=str(exc)[:240]) from exc
     return {"ok": True, "name": req.name, "result": result}
+
+
+@app.post("/skills/generate-adapter")
+async def generate_adapter_endpoint(
+    spec: dict,
+    x_nova_token: str | None = Header(default=None),
+) -> dict:
+    """Generates a safe lightweight skills/<slug>/adapter.py for a LOW-risk Recorded Only repo."""
+    _verify_token(x_nova_token)
+    try:
+        res = await asyncio.to_thread(generate_and_register_adapter, ADAPTER_MANAGER, spec)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)[:240]) from exc
+    return res
+
+
+# --- Sprint A: Skill Evolution Engine (zero-exec scan + 10s sandbox + human approve + rollback) ---
+def _extract_multipart_zip(body: bytes, content_type: str) -> tuple[bytes, str]:
+    """Parses multipart/form-data upload via stdlib email parser (no python-multipart dep required)."""
+    from email.parser import BytesParser
+
+    raw_msg = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("latin-1") + body
+    msg = BytesParser().parsebytes(raw_msg)
+    for part in msg.walk():
+        if part.get_content_maintype() == "multipart":
+            continue
+        filename = part.get_filename()
+        if filename:
+            return part.get_payload(decode=True) or b"", filename
+    raise ValueError("No .zip file found in multipart upload.")
+
+
+@app.post("/skills/evolution/analyze")
+async def evolution_analyze(
+    request: Request,
+    x_nova_token: str | None = Header(default=None),
+) -> dict:
+    _verify_token(x_nova_token)
+    ctype = (request.headers.get("content-type") or "").lower()
+    try:
+        if "multipart/form-data" in ctype:
+            raw_body = await request.body()
+            zip_bytes, filename = _extract_multipart_zip(raw_body, request.headers.get("content-type") or "")
+            report = await asyncio.to_thread(
+                analyze_repo,
+                ADAPTER_MANAGER,
+                zip_bytes=zip_bytes,
+                zip_filename=filename,
+            )
+        else:
+            payload = await request.json()
+            github_url = str(payload.get("github_url") or "").strip()
+            report = await asyncio.to_thread(analyze_repo, ADAPTER_MANAGER, github_url=github_url)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)[:240]) from exc
+    return {"ok": True, "report": report}
+
+
+@app.post("/skills/evolution/prepare")
+async def evolution_prepare(
+    spec: dict,
+    x_nova_token: str | None = Header(default=None),
+) -> dict:
+    _verify_token(x_nova_token)
+    try:
+        return await asyncio.to_thread(prepare_evolution_candidate, ADAPTER_MANAGER, spec)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)[:240]) from exc
+
+
+@app.post("/skills/evolution/approve")
+async def evolution_approve(
+    payload: dict,
+    x_nova_token: str | None = Header(default=None),
+) -> dict:
+    _verify_token(x_nova_token)
+    slug = str(payload.get("slug") or payload.get("name") or "").strip()
+    if not slug:
+        raise HTTPException(status_code=400, detail="Missing skill slug.")
+    try:
+        return await asyncio.to_thread(approve_evolution_candidate, ADAPTER_MANAGER, slug)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)[:240]) from exc
+
+
+@app.post("/skills/evolution/rollback")
+async def evolution_rollback(
+    payload: dict,
+    x_nova_token: str | None = Header(default=None),
+) -> dict:
+    _verify_token(x_nova_token)
+    name = str(payload.get("name") or payload.get("slug") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Missing skill name.")
+    try:
+        return await asyncio.to_thread(rollback_evolution_skill, ADAPTER_MANAGER, name)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)[:240]) from exc
 
 
 # --- Sprint 5: Long-Term Memory JSON Sync & 60s One-Time Encrypted Sync ---
