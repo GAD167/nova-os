@@ -34,9 +34,11 @@ from media.ffmpeg_engine import (
     VALID_TRANSITIONS,
     generate_viral_ass_subtitles,
 )
+from adapter_manager import AdapterManager, SkillDisabledError
 from skill_manager import load_registry
 
 BASE_DIR = Path(__file__).resolve().parent
+ADAPTER_MANAGER = AdapterManager(base_dir=BASE_DIR)
 WEB_DIST_DIR = BASE_DIR.parent / "web" / "dist"
 OVERLAY_SCRIPT = BASE_DIR / "circle_overlay.py"
 PHOTO_WORKER_SCRIPT = BASE_DIR / "media" / "photo_worker.py"
@@ -343,6 +345,57 @@ async def plugins_registry(x_nova_token: str | None = Header(default=None)) -> d
     return load_registry()
 
 
+# --- Modular Adapter Layer (On-Demand Lightweight Skills) ---
+class SkillToggleRequest(BaseModel):
+    name: str
+    enabled: bool | None = None
+
+
+class SkillRunRequest(BaseModel):
+    name: str
+    params: dict = {}
+
+
+@app.get("/skills")
+async def list_adapter_skills(x_nova_token: str | None = Header(default=None)) -> dict:
+    _verify_token(x_nova_token)
+    return {"ok": True, "skills": ADAPTER_MANAGER.list_skills()}
+
+
+@app.post("/skills/toggle")
+async def toggle_adapter_skill(
+    req: SkillToggleRequest,
+    x_nova_token: str | None = Header(default=None),
+) -> dict:
+    _verify_token(x_nova_token)
+    try:
+        updated = ADAPTER_MANAGER.toggle_skill(req.name, req.enabled)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return {"ok": True, "skill": updated}
+
+
+@app.post("/skills/run")
+async def run_adapter_skill(
+    req: SkillRunRequest,
+    x_nova_token: str | None = Header(default=None),
+) -> dict:
+    _verify_token(x_nova_token)
+    try:
+        result = await asyncio.to_thread(ADAPTER_MANAGER.run_skill, req.name, **req.params)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except SkillDisabledError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except TypeError as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid skill params: {exc}") from exc
+    except (FileNotFoundError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)[:240]) from exc
+    return {"ok": True, "name": req.name, "result": result}
+
+
 # --- Sprint 5: Long-Term Memory JSON Sync & 60s One-Time Encrypted Sync ---
 MEMORY_FILE = BASE_DIR / "memory.json"
 _SYNC_SLOTS: dict[str, dict] = {}
@@ -420,7 +473,7 @@ if WEB_DIST_DIR.exists():
 
     @app.get("/{full_path:path}")
     async def serve_spa(full_path: str):
-        if full_path.startswith(("proxy/", "tts/", "plugins/", "vision/", "git/", "media/", "memory", "sync/", "ws", "health")):
+        if full_path.startswith(("proxy/", "tts/", "plugins/", "skills/", "vision/", "git/", "media/", "memory", "sync/", "ws", "health")) or full_path == "skills":
             raise HTTPException(status_code=404, detail="API route not found")
         candidate = (WEB_DIST_DIR / full_path).resolve()
         if full_path and str(candidate).startswith(str(WEB_DIST_DIR.resolve())) and candidate.is_file():

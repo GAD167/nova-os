@@ -1,0 +1,19 @@
+{
+  "schemaVersion": "1.0.0",
+  "skills": [
+    {
+      "name": "screen_summarize",
+      "description": "Summarizes screen text or selected content using your existing free LLM API config (env vars).",
+      "entry_point": "skills/screen_summarize/adapter.py",
+      "function": "run",
+      "parameters": {
+        "text_or_prompt": {
+          "type": "string",
+          "description": "Screen text, code snippet, or selected content to summarize.",
+          "default": ""
+        }
+      },
+      "enabled": true
+    }
+  ]
+}
