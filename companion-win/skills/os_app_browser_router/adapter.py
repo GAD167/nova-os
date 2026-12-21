@@ -245,50 +245,131 @@ def _build_url(site_or_url: str, search_query: str = "", android: bool = False) 
     return SITE_URLS.get(s)
 
 
-def parse_route_intent(prompt: str) -> dict[str, str]:
-    """Parses natural open/search requests into browser, target app/site, and search query."""
-    text = (prompt or "").strip()
-    lower = text.lower()
-    browser = ""
-    search_query = ""
-    target = ""
+def _clean_entity(raw: str) -> str:
+    s = raw.strip().lower()
+    s = re.sub(r"^(?:the|a|an|my)\s+", "", s)
+    s = re.sub(r"\s+(?:please|pls|now|for\s+me|bro|machan|da|pa)$", "", s)
+    return s.strip(" .,?!\"'")
 
-    # Pattern: "open <site> in <browser> and search <query>"
+
+def _normalize_browser_name(raw: str) -> str:
+    return BROWSER_ALIASES.get(_clean_entity(raw), "")
+
+
+def parse_route_intent(prompt: str) -> dict[str, str]:
+    """
+    Parses natural, casual, multi-clause, and Tanglish open/search requests into
+    {browser, target, search_query}.
+    Examples:
+      - "can u open the chrome and open youtube"
+      - "open chrome and go to youtube"
+      - "chrome la youtube open pannu"
+      - "opera la youtube open panni lofi beats search pannu"
+      - "open youtube in opera and search lofi beats"
+    """
+    text = (prompt or "").strip()
+    lower = text.lower().strip(" ?!.")
+    # Strip polite/casual prefixes
+    lower = re.sub(
+        r"^(?:(?:hey|hi|ok|yo)\s+nova[,!\s]+|nova[,!\s]+)?(?:can|could|would|will)\s+(?:u|you)\s+(?:please\s+|pls\s+)?",
+        "",
+        lower,
+    )
+    lower = re.sub(r"^(?:please|pls|kindly|bro|machan|hey)\s+", "", lower)
+    lower = re.sub(r"\s+(?:for\s+me|please|pls|right\s+now|now)$", "", lower).strip(" .,?!")
+
+    browser_pat = r"(?:the\s+)?(google chrome|opera gx|microsoft edge|mozilla firefox|chrome|opera|operagx|edge|msedge|firefox|brave)"
+
+    # Tanglish 1: "<browser> la <site> open panni <query> search pannu"
+    mt1 = re.search(
+        rf"{browser_pat}\s+(?:la|le|lo)\s+(.+?)\s+(?:open\s+panni|open\s+pannitu|poi|la)\s+(.+?)\s+search\s+pann(?:u|unga|a)?$",
+        lower,
+    )
+    if mt1:
+        return {
+            "browser": _normalize_browser_name(mt1.group(1)),
+            "target": _clean_entity(mt1.group(2)),
+            "search_query": mt1.group(3).strip(),
+        }
+
+    # Tanglish 2: "<browser> la <site> open pannu"
+    mt2 = re.search(rf"{browser_pat}\s+(?:la|le|lo)\s+(.+?)\s+open\s+pann(?:u|unga|a)?$", lower)
+    if mt2:
+        return {
+            "browser": _normalize_browser_name(mt2.group(1)),
+            "target": _clean_entity(mt2.group(2)),
+            "search_query": "",
+        }
+
+    # Tanglish 3: "<site> la <query> search pannu"
+    mt3 = re.search(r"(.+?)\s+(?:la|le|lo)\s+(.+?)\s+(?:search|thedu|play)\s+pann(?:u|unga|a)?$", lower)
+    if mt3:
+        return {
+            "browser": "",
+            "target": _clean_entity(mt3.group(1)),
+            "search_query": mt3.group(2).strip(),
+        }
+
+    # Tanglish 4: "<app/site/browser> open pannu"
+    mt4 = re.search(r"^(.+?)\s+open\s+pann(?:u|unga|a)?$", lower)
+    if mt4:
+        tgt = _clean_entity(mt4.group(1))
+        b = _normalize_browser_name(tgt)
+        return {"browser": b, "target": "" if b else tgt, "search_query": ""}
+
+    # Multi-clause: "open (the) chrome and (open|go to|visit|launch) youtube [and search <q>]"
+    mc = re.search(
+        rf"(?:open|launch|start|use)\s+{browser_pat}\s*(?:,|and|then|&)\s*(?:open|launch|go\s+to|visit|load|browse)?\s*(.+?)(?:\s+(?:and\s+)?search(?:\s+for)?\s+(.+))?$",
+        lower,
+    )
+    if mc:
+        return {
+            "browser": _normalize_browser_name(mc.group(1)),
+            "target": _clean_entity(mc.group(2)),
+            "search_query": (mc.group(3) or "").strip(),
+        }
+
+    # Standard: "open <site> in/on/with/using (the) <browser> [and search <query>]"
     m = re.search(
-        r"(?:open|launch|start|go to)\s+(.+?)\s+(?:in|on|with|using)\s+(google chrome|opera gx|microsoft edge|mozilla firefox|chrome|opera|operagx|edge|msedge|firefox|brave)(?:\s+(?:and\s+)?search(?:\s+for)?\s+(.+))?$",
+        rf"(?:open|launch|start|go\s+to|visit)\s+(.+?)\s+(?:in|on|with|using)\s+{browser_pat}(?:\s+(?:and\s+)?search(?:\s+for)?\s+(.+))?$",
         lower,
     )
     if m:
-        target = m.group(1).strip()
-        browser = BROWSER_ALIASES.get(m.group(2).strip(), "")
-        search_query = (m.group(3) or "").strip()
-        return {"browser": browser, "target": target, "search_query": search_query}
+        return {
+            "browser": _normalize_browser_name(m.group(2)),
+            "target": _clean_entity(m.group(1)),
+            "search_query": (m.group(3) or "").strip(),
+        }
 
-    # Pattern: "search <query> on/in <site> in <browser>"
-    m2 = re.search(r"search(?:\s+for)?\s+(.+?)\s+(?:on|in)\s+([a-z0-9.-]+)(?:\s+(?:in|with|using)\s+(chrome|opera gx|opera|edge|firefox|brave))?$", lower)
+    # Pattern: "search <query> on/in <site> [in (the) <browser>]"
+    m2 = re.search(
+        rf"search(?:\s+for)?\s+(.+?)\s+(?:on|in)\s+([a-z0-9.-]+)(?:\s+(?:in|with|using)\s+{browser_pat})?$",
+        lower,
+    )
     if m2:
-        search_query = m2.group(1).strip()
-        target = m2.group(2).strip()
-        browser = BROWSER_ALIASES.get((m2.group(3) or "").strip(), "")
-        return {"browser": browser, "target": target, "search_query": search_query}
+        return {
+            "browser": _normalize_browser_name(m2.group(3) or ""),
+            "target": _clean_entity(m2.group(2)),
+            "search_query": m2.group(1).strip(),
+        }
 
     # Pattern: "open <app/site> and search <query>"
     m3 = re.search(r"(?:open|launch|start)\s+(.+?)\s+(?:and\s+)?search(?:\s+for)?\s+(.+)$", lower)
     if m3:
-        target = m3.group(1).strip()
-        search_query = m3.group(2).strip()
-        return {"browser": "", "target": target, "search_query": search_query}
+        return {
+            "browser": "",
+            "target": _clean_entity(m3.group(1)),
+            "search_query": m3.group(2).strip(),
+        }
 
-    # Simple pattern: "open <app/site/browser>"
-    m4 = re.search(r"(?:open|launch|start|run)\s+(.+)$", lower)
+    # Simple pattern: "open (the) <app/site/browser>"
+    m4 = re.search(r"(?:open|launch|start|run|go\s+to|visit)\s+(.+)$", lower)
     if m4:
-        target = m4.group(1).strip()
-        if target in BROWSER_ALIASES:
-            browser = BROWSER_ALIASES[target]
-            target = ""
-        return {"browser": browser, "target": target, "search_query": ""}
+        tgt = _clean_entity(m4.group(1))
+        b = _normalize_browser_name(tgt)
+        return {"browser": b, "target": "" if b else tgt, "search_query": ""}
 
-    return {"browser": "", "target": text, "search_query": ""}
+    return {"browser": "", "target": _clean_entity(lower), "search_query": ""}
 
 
 def _launch_browser(exe_path: str | None, url: str | None) -> str:

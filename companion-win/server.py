@@ -583,11 +583,11 @@ async def evolution_rollback(
 
 # --- Sprint B: Universal App, Multi-Browser Automation & All-Files Engine ---
 _FILE_INTENT_RE = re.compile(
-    r"^(?:find(?:\s+and\s+open)?|locate|where\s+is|search\s+(?:my\s+)?(?:files?|folders?|pc|laptop|drives?))\b|\b(?:book|pdf|clip|video|doc|docx|ppt|pptx|presentation|screenshot|file|folder)\b",
+    r"\b(?:find(?:\s+and\s+open)?|locate|where\s+is|search\s+(?:my\s+)?(?:files?|folders?|pc|laptop|drives?)|book|pdf|clip|video|doc|docx|ppt|pptx|presentation|screenshot|file|folder)\b",
     re.I,
 )
 _APP_OPEN_RE = re.compile(
-    r"^(?:open|launch|start|go\s+to)\s+|\b(?:in|on|with|using)\s+(?:google\s+chrome|opera\s+gx|microsoft\s+edge|mozilla\s+firefox|chrome|opera|edge|firefox|brave)\b",
+    r"\b(?:open|launch|start|go\s+to|visit|pannu|panni|pannunga)\b|\b(?:in|on|with|using)\s+(?:the\s+)?(?:google\s+chrome|opera\s+gx|microsoft\s+edge|mozilla\s+firefox|chrome|opera|edge|firefox|brave)\b",
     re.I,
 )
 
@@ -619,21 +619,21 @@ async def os_route(
         if not _is_skill_enabled("browser_automator"):
             raise HTTPException(status_code=409, detail="Skill 'browser_automator' is disabled.")
         result = await asyncio.to_thread(browser_automator.run, prompt, "", dry_run)
-        return {"ok": True, "routed_to": "browser_automator", "result": result}
+        return {"ok": True, "handled": True, "routed_to": "browser_automator", "result": result}
 
     if _FILE_INTENT_RE.search(prompt) and not re.search(r"\b(youtube|instagram|google|github|reddit|spotify|whatsapp|chrome|opera|edge|firefox|brave)\b", prompt, re.I):
         if not _is_skill_enabled("universal_file_finder"):
             raise HTTPException(status_code=409, detail="Skill 'universal_file_finder' is disabled.")
         result = await asyncio.to_thread(universal_file_finder.run, prompt, dry_run)
-        return {"ok": True, "routed_to": "universal_file_finder", "result": result}
+        return {"ok": True, "handled": bool(result.get("ok") or result.get("status") in ("awaiting_confirmation", "multiple_matches")), "routed_to": "universal_file_finder", "result": result}
 
     if _APP_OPEN_RE.search(prompt):
         if not _is_skill_enabled("os_app_browser_router"):
             raise HTTPException(status_code=409, detail="Skill 'os_app_browser_router' is disabled.")
         result = await asyncio.to_thread(os_app_browser_router.run, prompt, client_platform, dry_run)
-        return {"ok": True, "routed_to": "os_app_browser_router", "result": result}
+        return {"ok": True, "handled": bool(result.get("ok")), "routed_to": "os_app_browser_router", "result": result}
 
-    return {"ok": False, "routed_to": None, "result": {"status": "unmatched", "message": "No Sprint B OS command matched."}}
+    return {"ok": False, "handled": False, "routed_to": None, "result": {"status": "unmatched", "message": "No Sprint B OS command matched."}}
 
 
 @app.post("/skills/action/confirm")

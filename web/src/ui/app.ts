@@ -1017,31 +1017,51 @@ export class NovaApp {
       }
     }
 
-    // 0. Sprint B Natural OS / Multi-Browser / File / Confirmation-Gated Automation routing
-    if (
+    // 0. Sprint B Natural OS / Multi-Browser / File / Tanglish / Confirmation-Gated routing
+    // Send casual, polite, multi-clause, and Tanglish action commands to /skills/os/route FIRST
+    // before falling back to the general LLM.
+    const looksLikeOsCommand =
       !translatorMode &&
       !imageDataUrl &&
-      /^(?:open|launch|start|go\s+to|find|locate|where\s+is|send\s+(?:a\s+)?(?:whatsapp\s+)?message\s+to|whatsapp|message)\b/i.test(
+      /\b(?:open|launch|start|go\s+to|visit|find|locate|where\s+is|pannu|panni|pannunga|send\s+(?:a\s+)?(?:whatsapp\s+)?message|whatsapp|search\s+.+\s+(?:in|on))\b/i.test(
         prompt.trim(),
-      )
-    ) {
+      );
+    if (looksLikeOsCommand) {
+      const base =
+        (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost') &&
+        window.location.port === '8765'
+          ? ''
+          : 'http://127.0.0.1:8765';
+      const pairingToken = (() => {
+        try {
+          return (localStorage.getItem('nova_os_pairing_token') ?? '').trim();
+        } catch {
+          return '';
+        }
+      })();
+      const routeHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
+      if (pairingToken) routeHeaders['X-Nova-Token'] = pairingToken;
+
       try {
-        const base =
-          (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost') &&
-          window.location.port === '8765'
-            ? ''
-            : 'http://127.0.0.1:8765';
         const osRes = await fetch(`${base}/skills/os/route`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: routeHeaders,
           body: JSON.stringify({
             prompt,
             client_platform: /android/i.test(navigator.userAgent) ? 'android' : 'windows',
           }),
         });
+        if (osRes.status === 401) {
+          const authMsg = 'OS bridge rejected request (401). Check your companion pairing token.';
+          this.chatLog.push({ role: 'user', text: prompt }, { role: 'error', text: authMsg });
+          this.showTranscript(authMsg, true, true);
+          if (this.drawerOpen && this.activeDrawerTab === 'chat') this.renderDrawer();
+          return;
+        }
         if (osRes.ok) {
           const osJson = (await osRes.json()) as {
             ok?: boolean;
+            handled?: boolean;
             routed_to?: string | null;
             result?: {
               status?: string;
@@ -1054,7 +1074,10 @@ export class NovaApp {
             };
           };
           const r = osJson.result;
-          if (osJson.ok && r) {
+          const isHandled =
+            osJson.handled === true ||
+            (osJson.ok && r && r.status && r.status !== 'unmatched' && r.status !== 'not_found');
+          if (isHandled && r) {
             if (r.status === 'deep_link' && r.url) {
               window.open(r.url, '_blank', 'noopener');
             }
@@ -1068,7 +1091,7 @@ export class NovaApp {
                 onConfirm: async () => {
                   const cr = await fetch(`${base}/skills/action/confirm`, {
                     method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
+                    headers: routeHeaders,
                     body: JSON.stringify({ action_id: actionId }),
                   });
                   const cj = (await cr.json().catch(() => ({}))) as { message?: string };
@@ -1100,7 +1123,14 @@ export class NovaApp {
           }
         }
       } catch {
-        // Companion offline — fall through smoothly to normal LLM chat
+        // Surface a clear subtle status hint when companion bridge is offline for explicit app/browser actions
+        if (/\b(?:open|launch)\s+(?:the\s+)?(?:chrome|opera|edge|firefox|brave|vs\s?code|whatsapp|spotify)\b/i.test(prompt)) {
+          const hint = 'Local companion bridge (127.0.0.1:8765) is unreachable — start server.py to launch desktop apps.';
+          this.showTranscript(hint, true, true);
+          this.chatLog.push({ role: 'user', text: prompt }, { role: 'error', text: hint });
+          if (this.drawerOpen && this.activeDrawerTab === 'chat') this.renderDrawer();
+          return;
+        }
       }
     }
 
